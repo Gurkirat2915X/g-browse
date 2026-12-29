@@ -1,0 +1,772 @@
+mod adblock;
+mod media;
+mod storage;
+mod tabs;
+
+use serde_json::{Value, json};
+use tao::{
+    dpi::{LogicalPosition, LogicalSize},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    window::{Icon, WindowBuilder},
+};
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
+
+use adblock::GBlockEngine;
+use media::{MediaCommand, MediaController};
+use storage::{HOME_SENTINEL, Storage, home_page_url, is_home_url, profile_dir};
+use tabs::TabManager;
+
+const BASE_TOOLBAR_HEIGHT: f64 = 82.0;
+
+#[derive(Debug)]
+pub enum UserEvent {
+    ToolbarIpc(String),
+    Shortcut(String),
+    TabUrlChanged {
+        tab_id: u64,
+        url: String,
+    },
+    TabTitleChanged {
+        tab_id: u64,
+        title: String,
+    },
+    TabLoadChanged {
+        tab_id: u64,
+        is_loading: bool,
+        url: String,
+    },
+    TabAudioChanged {
+        tab_id: u64,
+        is_playing: bool,
+    },
+    TabMediaMeta {
+        tab_id: u64,
+        title: String,
+        artist: String,
+        artwork: String,
+    },
+    MediaCommand(MediaCommand),
+    AdBlocked {
+        tab_id: u64,
+    },
+    OpenInNewTab(String),
+    DownloadStatus {
+        text: String,
+        done: bool,
+    },
+}
+
+fn normalize_url(input: &str, home_file_url: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(HOME_SENTINEL) {
+        return home_file_url.to_string();
+    }
+
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://")
+    {
+        return trimmed.to_string();
+    }
+
+    if !trimmed.contains(' ') && (trimmed.contains('.') || trimmed.starts_with("localhost")) {
+        return format!("https://{trimmed}");
+    }
+
+    let query: String = trimmed
+        .bytes()
+        .map(|b| match b {
+            b' ' => "+".to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+
+    format!("https://www.google.com/search?q={query}")
+}
+
+fn toolbar_rect(width: f64, toolbar_height: f64) -> Rect {
+    Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(width.max(1.0), toolbar_height.max(BASE_TOOLBAR_HEIGHT)).into(),
+    }
+}
+
+pub fn content_rect(width: f64, height: f64, toolbar_height: f64) -> Rect {
+    Rect {
+        position: LogicalPosition::new(0.0, toolbar_height).into(),
+        size: LogicalSize::new(width.max(1.0), (height - toolbar_height).max(1.0)).into(),
+    }
+}
+
+fn sync_toolbar(
+    toolbar: &WebView,
+    manager: &TabManager,
+    storage: &Storage,
+    gblock: &GBlockEngine,
+    home_file_url: &str,
+) {
+    if let Ok(payload) = serde_json::to_string(&manager.tabs_json()) {
+        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetTabs({payload});"));
+    }
+    if let Some(active) = manager.active_tab() {
+        let on_home = is_home_url(&active.url, home_file_url);
+        let display_url = if on_home { "" } else { active.url.as_str() };
+        if let Ok(url) = serde_json::to_string(display_url) {
+            let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetUrl({url});"));
+        }
+        let loading = if active.is_loading { "true" } else { "false" };
+        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetLoading({loading});"));
+        let bookmarked = if storage.is_bookmarked(&active.url) {
+            "true"
+        } else {
+            "false"
+        };
+        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetBookmarked({bookmarked});"));
+        let shield_enabled = if on_home || gblock.is_site_enabled(&active.url) {
+            "true"
+        } else {
+            "false"
+        };
+        let blocked = active.blocked_count;
+        let host = if on_home {
+            "G-browse home".to_string()
+        } else {
+            adblock::extract_host(&active.url).unwrap_or_else(|| "this site".to_string())
+        };
+        let host_json = serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".to_string());
+        let rules_count = gblock.rules_count();
+        let _ = toolbar.evaluate_script(&format!(
+            "window.__gblockUpdate({shield_enabled}, {blocked}, {host_json}, {rules_count});"
+        ));
+    }
+}
+
+fn main() -> wry::Result<()> {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window_icon = Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok();
+
+    let window = WindowBuilder::new()
+        .with_title("G-browse")
+        .with_decorations(false)
+        .with_window_icon(window_icon)
+        .with_inner_size(LogicalSize::new(1240.0, 820.0))
+        .build(&event_loop)
+        .expect("failed to create window");
+
+    let mut current_toolbar_height = BASE_TOOLBAR_HEIGHT;
+    let initial_size = window.inner_size().to_logical::<f64>(window.scale_factor());
+
+    // Top chrome (logo, tab strip, navigation bar, find bar, autocomplete dropdown)
+    let toolbar_proxy = proxy.clone();
+    let toolbar = tabs::with_system_theme(WebViewBuilder::new())
+        .with_html(include_str!("../ui/dist/toolbar.html"))
+        .with_bounds(toolbar_rect(initial_size.width, current_toolbar_height))
+        .with_ipc_handler(move |req| {
+            let _ = toolbar_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+        })
+        .build_as_child(&window)?;
+
+    // Native Windows SMTC controller owned by g-browse.exe (shows "G-browse" in Now Playing)
+    let media = MediaController::new(&window, proxy.clone());
+    let mut audio_stack: Vec<u64> = Vec::new();
+    let mut last_audio_tab_id: Option<u64> = None;
+
+    // Shared persistent profile context (stores cookies, localStorage, IndexedDB)
+    let data_dir = profile_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let mut web_context = WebContext::new(Some(data_dir));
+
+    // Prepare custom G-Browse home page (Google Search)
+    let home_url = home_page_url();
+
+    // Initialize G-block (3-layer ad & tracker blocker)
+    let gblock = GBlockEngine::load();
+
+    // Load session, history & bookmarks
+    let mut storage = Storage::load();
+    let session = storage.load_session();
+
+    // Restore tabs lazily: only the active tab builds a webview immediately.
+    let mut manager = TabManager::new();
+    for saved in session.tabs {
+        let resolved_url = if is_home_url(&saved.url, &home_url) {
+            home_url.clone()
+        } else {
+            saved.url
+        };
+        manager.add_lazy_tab(resolved_url, saved.title);
+    }
+    let bounds = content_rect(
+        initial_size.width,
+        initial_size.height,
+        current_toolbar_height,
+    );
+    manager.activate(
+        session.active_index,
+        &window,
+        &mut web_context,
+        &proxy,
+        &gblock,
+        bounds,
+    )?;
+    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        let window_logical = || window.inner_size().to_logical::<f64>(window.scale_factor());
+        let apply_layout = |toolbar: &WebView, manager: &TabManager, tb_height: f64| {
+            let sz = window_logical();
+            let _ = toolbar.set_bounds(toolbar_rect(sz.width, tb_height));
+            manager.resize_active(sz.width, sz.height, tb_height);
+            tabs::bring_to_front(toolbar);
+        };
+
+        let mut handle_action = |action: &str| match action {
+            "new_tab" => {
+                let idx = manager.tabs.len();
+                manager.add_lazy_tab(home_url.clone(), "New Tab".to_string());
+                let sz = window_logical();
+                let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                let _ = manager.activate(idx, &window, &mut web_context, &proxy, &gblock, rect);
+                storage.save_session(&manager.saved_tabs(), manager.active_index);
+                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                let _ = toolbar.evaluate_script("window.__gbrowseFocusUrl();");
+            }
+            "close_active_tab" | "close_tab" => {
+                let idx = manager.active_index;
+                if manager.tabs.len() <= 1 {
+                    let _ = manager.close_at(idx);
+                    manager.add_lazy_tab(home_url.clone(), "New Tab".to_string());
+                } else {
+                    let _ = manager.close_at(idx);
+                }
+                let sz = window_logical();
+                let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                let _ = manager.activate(
+                    manager.active_index,
+                    &window,
+                    &mut web_context,
+                    &proxy,
+                    &gblock,
+                    rect,
+                );
+                storage.save_session(&manager.saved_tabs(), manager.active_index);
+                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+            }
+            "reopen_tab" => {
+                if let Some(saved) = manager.closed_tabs.pop() {
+                    let idx = manager.tabs.len();
+                    manager.add_lazy_tab(saved.url, saved.title);
+                    let sz = window_logical();
+                    let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                    let _ = manager.activate(idx, &window, &mut web_context, &proxy, &gblock, rect);
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                }
+            }
+            "next_tab" => {
+                if manager.tabs.len() > 1 {
+                    let next = (manager.active_index + 1) % manager.tabs.len();
+                    let sz = window_logical();
+                    let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                    let _ =
+                        manager.activate(next, &window, &mut web_context, &proxy, &gblock, rect);
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                }
+            }
+            "prev_tab" => {
+                if manager.tabs.len() > 1 {
+                    let prev = (manager.active_index + manager.tabs.len() - 1) % manager.tabs.len();
+                    let sz = window_logical();
+                    let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                    let _ =
+                        manager.activate(prev, &window, &mut web_context, &proxy, &gblock, rect);
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                }
+            }
+            "back" => {
+                if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
+                    let _ = wv.evaluate_script("history.back()");
+                }
+            }
+            "forward" => {
+                if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
+                    let _ = wv.evaluate_script("history.forward()");
+                }
+            }
+            "reload" => {
+                if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
+                    let _ = wv.evaluate_script("location.reload()");
+                }
+            }
+            "stop" => {
+                if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
+                    let _ = wv.evaluate_script("window.stop()");
+                }
+                if let Some(tab) = manager.active_tab_mut() {
+                    tab.is_loading = false;
+                }
+                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+            }
+            "home" => {
+                if let Some(tab) = manager.active_tab_mut() {
+                    tab.url = home_url.clone();
+                    tab.blocked_count = 0;
+                    if let Ok(mut u) = tab.shared_url.lock() {
+                        *u = home_url.clone();
+                    }
+                    if let Some(wv) = &tab.webview {
+                        let _ = wv.load_url(&home_url);
+                    }
+                }
+                storage.save_session(&manager.saved_tabs(), manager.active_index);
+                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+            }
+            "focus_url" => {
+                let _ = toolbar.focus();
+                let _ = toolbar.evaluate_script("window.__gbrowseFocusUrl();");
+            }
+            "find" => {
+                let _ = toolbar.focus();
+                let _ = toolbar.evaluate_script("window.__gbrowseOpenFind();");
+            }
+            "toggle_bookmark" | "bookmark" => {
+                if let Some(tab) = manager.active_tab() {
+                    if !is_home_url(&tab.url, &home_url) {
+                        let saved = storage.toggle_bookmark(&tab.url, &tab.title);
+                        let flag = if saved { "true" } else { "false" };
+                        let _ = toolbar
+                            .evaluate_script(&format!("window.__gbrowseSetBookmarked({flag});"));
+                    }
+                }
+            }
+            "toggle_gblock" => {
+                if let Some(tab) = manager.active_tab_mut() {
+                    if !is_home_url(&tab.url, &home_url) {
+                        let _enabled = gblock.toggle_site(&tab.url);
+                        tab.blocked_count = 0;
+                        if let Some(wv) = &tab.webview {
+                            let _ = wv.evaluate_script("location.reload()");
+                        }
+                    }
+                }
+                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+            }
+            "open_filters" => {
+                let path = adblock::gblock_dir().join("filters.txt");
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("open").arg(path).spawn();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+                }
+            }
+            _ => {}
+        };
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                storage.save_session(&manager.saved_tabs(), manager.active_index);
+                *control_flow = ControlFlow::Exit;
+            }
+
+            Event::WindowEvent {
+                event: WindowEvent::Resized(new_size),
+                ..
+            } => {
+                let logical = new_size.to_logical::<f64>(window.scale_factor());
+                let _ = toolbar.set_bounds(toolbar_rect(logical.width, current_toolbar_height));
+                manager.resize_active(logical.width, logical.height, current_toolbar_height);
+            }
+
+            Event::UserEvent(UserEvent::Shortcut(cmd)) => {
+                handle_action(&cmd);
+            }
+
+            Event::UserEvent(UserEvent::OpenInNewTab(url)) => {
+                let idx = manager.tabs.len();
+                manager.add_lazy_tab(url, "New Tab".to_string());
+                let sz = window_logical();
+                let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                let _ = manager.activate(idx, &window, &mut web_context, &proxy, &gblock, rect);
+                storage.save_session(&manager.saved_tabs(), manager.active_index);
+                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+            }
+
+            Event::UserEvent(UserEvent::ToolbarIpc(body)) => {
+                let Ok(value) = serde_json::from_str::<Value>(&body) else {
+                    return;
+                };
+                match value.get("type").and_then(Value::as_str) {
+                    Some("navigate") => {
+                        if let Some(raw) = value.get("url").and_then(Value::as_str) {
+                            let target = normalize_url(raw, &home_url);
+                            if let Some(tab) = manager.active_tab_mut() {
+                                tab.url = target.clone();
+                                tab.blocked_count = 0;
+                                if let Ok(mut u) = tab.shared_url.lock() {
+                                    *u = target.clone();
+                                }
+                                if let Some(wv) = &tab.webview {
+                                    let _ = wv.load_url(&target);
+                                }
+                            }
+                            storage.save_session(&manager.saved_tabs(), manager.active_index);
+                            sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                        }
+                    }
+                    Some("select_tab") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_u64)
+                            && let Some(idx) = manager.find_index_by_id(id)
+                        {
+                            let sz = window_logical();
+                            let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                            let _ = manager.activate(
+                                idx,
+                                &window,
+                                &mut web_context,
+                                &proxy,
+                                &gblock,
+                                rect,
+                            );
+                            storage.save_session(&manager.saved_tabs(), manager.active_index);
+                            sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                        }
+                    }
+                    Some("close_tab") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_u64)
+                            && let Some(idx) = manager.find_index_by_id(id)
+                        {
+                            if manager.tabs.len() <= 1 {
+                                let _ = manager.close_at(idx);
+                                manager.add_lazy_tab(home_url.clone(), "New Tab".to_string());
+                            } else {
+                                let _ = manager.close_at(idx);
+                            }
+                            let sz = window_logical();
+                            let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                            let _ = manager.activate(
+                                manager.active_index,
+                                &window,
+                                &mut web_context,
+                                &proxy,
+                                &gblock,
+                                rect,
+                            );
+                            storage.save_session(&manager.saved_tabs(), manager.active_index);
+                            sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                        }
+                    }
+                    Some("suggest") => {
+                        let query = value.get("query").and_then(Value::as_str).unwrap_or("");
+                        let items: Vec<Value> = storage
+                            .suggest(query, 6)
+                            .into_iter()
+                            .map(|s| {
+                                json!({
+                                    "url": s.url,
+                                    "title": s.title,
+                                    "kind": s.kind,
+                                })
+                            })
+                            .collect();
+                        if let Ok(encoded) = serde_json::to_string(&items) {
+                            let _ = toolbar.evaluate_script(&format!(
+                                "window.__gbrowseSetSuggestions({encoded});"
+                            ));
+                        }
+                    }
+                    Some("find") => {
+                        if let Some(query) = value.get("query").and_then(Value::as_str) {
+                            let backwards = value
+                                .get("backwards")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if let Ok(q_json) = serde_json::to_string(query)
+                                && let Some(wv) =
+                                    manager.active_tab().and_then(|t| t.webview.as_ref())
+                            {
+                                let _ = wv.evaluate_script(&format!(
+                                    "window.find({q_json}, false, {backwards}, true, false, false, false);"
+                                ));
+                            }
+                        }
+                    }
+                    Some("toolbar_height") => {
+                        if let Some(h) = value.get("height").and_then(Value::as_f64) {
+                            current_toolbar_height = h.clamp(BASE_TOOLBAR_HEIGHT, 420.0);
+                            apply_layout(&toolbar, &manager, current_toolbar_height);
+                        }
+                    }
+                    Some("win_minimize") => {
+                        window.set_minimized(true);
+                    }
+                    Some("win_maximize") => {
+                        window.set_maximized(!window.is_maximized());
+                    }
+                    Some("win_close") => {
+                        storage.save_session(&manager.saved_tabs(), manager.active_index);
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    Some("win_drag") => {
+                        let _ = window.drag_window();
+                    }
+                    Some(other) => handle_action(other),
+                    None => {}
+                }
+            }
+
+            Event::UserEvent(UserEvent::TabUrlChanged { tab_id, url }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id) {
+                    let is_active = idx == manager.active_index;
+                    let title = if let Some(tab) = manager.tabs.get_mut(idx) {
+                        tab.url = url.clone();
+                        tab.blocked_count = 0;
+                        if let Ok(mut u) = tab.shared_url.lock() {
+                            *u = url.clone();
+                        }
+                        tab.title.clone()
+                    } else {
+                        String::new()
+                    };
+                    storage.record_visit(&url, &title);
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    if is_active {
+                        sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::TabTitleChanged { tab_id, title }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id) {
+                    let is_active = idx == manager.active_index;
+                    let (url, is_playing) = if let Some(tab) = manager.tabs.get_mut(idx) {
+                        tab.title = title.clone();
+                        (tab.url.clone(), tab.is_playing_audio)
+                    } else {
+                        (String::new(), false)
+                    };
+                    storage.update_history_title(&url, &title);
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    if is_playing {
+                        if audio_stack.last().copied() == Some(tab_id)
+                            && let Some(mc) = &media
+                            && let Some(tab) = manager.tabs.get(idx)
+                        {
+                            let m_title = if tab.media_title.is_empty() {
+                                tab.title.as_str()
+                            } else {
+                                tab.media_title.as_str()
+                            };
+                            let art = (!tab.media_artwork.is_empty())
+                                .then_some(tab.media_artwork.as_str());
+                            mc.update(true, m_title, &tab.media_artist, art);
+                        }
+                    }
+                    if is_active {
+                        if title.trim().is_empty() {
+                            window.set_title("G-browse");
+                        } else {
+                            window.set_title(&format!("{title} — G-browse"));
+                        }
+                        sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::TabLoadChanged {
+                tab_id,
+                is_loading,
+                url,
+            }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id) {
+                    if let Some(tab) = manager.tabs.get_mut(idx) {
+                        tab.is_loading = is_loading;
+                        if !url.is_empty() {
+                            tab.url = url.clone();
+                            if let Ok(mut u) = tab.shared_url.lock() {
+                                *u = url.clone();
+                            }
+                        }
+                    }
+                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                }
+            }
+
+            Event::UserEvent(UserEvent::TabAudioChanged { tab_id, is_playing }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id) {
+                    if let Some(tab) = manager.tabs.get_mut(idx) {
+                        tab.is_playing_audio = is_playing;
+                        // If a background tab stopped playing audio, hide it to save CPU/GPU.
+                        if idx != manager.active_index && !is_playing {
+                            if let Some(wv) = &tab.webview {
+                                let _ = wv.set_visible(false);
+                            }
+                        }
+                    }
+
+                    // Most-recently-started stack: newest playing tab moves to the top.
+                    audio_stack.retain(|&id| id != tab_id);
+                    if is_playing {
+                        audio_stack.push(tab_id);
+                        last_audio_tab_id = Some(tab_id);
+                    }
+                    // Prune any closed tabs from the stack.
+                    audio_stack.retain(|&id| manager.find_index_by_id(id).is_some());
+
+                    if let Some(mc) = &media {
+                        let active_playing_id = audio_stack.iter().rev().copied().find(|&id| {
+                            manager
+                                .find_index_by_id(id)
+                                .and_then(|i| manager.tabs.get(i))
+                                .is_some_and(|t| t.is_playing_audio)
+                        });
+                        if let Some(top_id) = active_playing_id
+                            && let Some(top_tab) = manager
+                                .find_index_by_id(top_id)
+                                .and_then(|i| manager.tabs.get(i))
+                        {
+                            last_audio_tab_id = Some(top_id);
+                            let m_title = if top_tab.media_title.is_empty() {
+                                top_tab.title.as_str()
+                            } else {
+                                top_tab.media_title.as_str()
+                            };
+                            let art = (!top_tab.media_artwork.is_empty())
+                                .then_some(top_tab.media_artwork.as_str());
+                            mc.update(true, m_title, &top_tab.media_artist, art);
+                        } else {
+                            let fallback_title = last_audio_tab_id
+                                .and_then(|id| manager.find_index_by_id(id))
+                                .and_then(|i| manager.tabs.get(i))
+                                .map(|t| t.title.as_str())
+                                .unwrap_or("G-browse");
+                            mc.update(false, fallback_title, "G-browse", None);
+                        }
+                    }
+                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                }
+            }
+
+            Event::UserEvent(UserEvent::TabMediaMeta {
+                tab_id,
+                title,
+                artist,
+                artwork,
+            }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id) {
+                    let is_playing = if let Some(tab) = manager.tabs.get_mut(idx) {
+                        tab.media_title = title.clone();
+                        tab.media_artist = artist.clone();
+                        tab.media_artwork = artwork.clone();
+                        tab.is_playing_audio
+                    } else {
+                        false
+                    };
+                    if is_playing
+                        && audio_stack.last().copied() == Some(tab_id)
+                        && let Some(mc) = &media
+                    {
+                        let art = (!artwork.is_empty()).then_some(artwork.as_str());
+                        mc.update(true, &title, &artist, art);
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::MediaCommand(cmd)) => {
+                let target_idx = audio_stack
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find_map(|id| {
+                        let i = manager.find_index_by_id(id)?;
+                        manager.tabs.get(i)?.is_playing_audio.then_some(i)
+                    })
+                    .or_else(|| last_audio_tab_id.and_then(|id| manager.find_index_by_id(id)))
+                    .unwrap_or(manager.active_index);
+
+                if let Some(wv) = manager.tabs.get(target_idx).and_then(|t| t.webview.as_ref()) {
+                    let js = match cmd {
+                        MediaCommand::Play => {
+                            r#"(() => {
+                              const m = document.querySelector('video, audio');
+                              if (m) m.play().catch(() => {});
+                              else document.querySelector('.ytp-play-button')?.click();
+                            })();"#
+                        }
+                        MediaCommand::Pause => {
+                            r#"(() => {
+                              document.querySelectorAll('video, audio').forEach(m => m.pause());
+                            })();"#
+                        }
+                        MediaCommand::Next => {
+                            r#"(() => {
+                              const btn = document.querySelector('.ytp-next-button');
+                              if (btn) btn.click();
+                            })();"#
+                        }
+                        MediaCommand::Previous => {
+                            r#"(() => {
+                              const btn = document.querySelector('.ytp-prev-button');
+                              if (btn) btn.click();
+                              else { const m = document.querySelector('video, audio'); if (m) m.currentTime = 0; }
+                            })();"#
+                        }
+                    };
+                    let _ = wv.evaluate_script(js);
+                }
+            }
+
+            Event::UserEvent(UserEvent::AdBlocked { tab_id }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id) {
+                    let (count, enabled, host) = if let Some(tab) = manager.tabs.get_mut(idx) {
+                        tab.blocked_count = tab.blocked_count.saturating_add(1);
+                        let h = adblock::extract_host(&tab.url)
+                            .unwrap_or_else(|| "this site".to_string());
+                        (tab.blocked_count, gblock.is_site_enabled(&tab.url), h)
+                    } else {
+                        (0, true, String::new())
+                    };
+                    if idx == manager.active_index {
+                        let flag = if enabled { "true" } else { "false" };
+                        let host_json =
+                            serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".to_string());
+                        let rules_count = gblock.rules_count();
+                        let _ = toolbar.evaluate_script(&format!(
+                            "window.__gblockUpdate({flag}, {count}, {host_json}, {rules_count});"
+                        ));
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::DownloadStatus { text, done }) => {
+                if let Ok(encoded) = serde_json::to_string(&text) {
+                    let done_flag = if done { "true" } else { "false" };
+                    let _ = toolbar.evaluate_script(&format!(
+                        "window.__gbrowseDownloadStatus({encoded}, {done_flag});"
+                    ));
+                }
+            }
+
+            _ => {}
+        }
+    });
+}

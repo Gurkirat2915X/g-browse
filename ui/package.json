@@ -1,0 +1,21 @@
+{
+  "name": "g-browse-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build:toolbar": "vite build --mode toolbar",
+    "build:home": "vite build --mode home",
+    "build": "bun run build:toolbar && bun run build:home",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "solid-js": "^1.9.5"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.1.0",
+    "vite-plugin-solid": "^2.11.2"
+  }
+}

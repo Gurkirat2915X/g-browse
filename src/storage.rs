@@ -1,0 +1,380 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+pub const HOME_SENTINEL: &str = "g-browse://home";
+const MAX_HISTORY_ITEMS: usize = 500;
+
+/// Ensures the embedded custom home page is written locally and returns its `file://` URL.
+pub fn home_page_url() -> String {
+    let dir = app_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("home.html");
+    let _ = fs::write(&path, include_str!("../ui/dist/home.html"));
+
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
+pub fn is_home_url(url: &str, home_file_url: &str) -> bool {
+    let normalized = url.replace("%20", " ").replace('\\', "/").to_lowercase();
+    let expected = home_file_url
+        .replace("%20", " ")
+        .replace('\\', "/")
+        .to_lowercase();
+    url == HOME_SENTINEL || normalized == expected || normalized.ends_with("/g-browse/home.html")
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedTab {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionData {
+    pub tabs: Vec<SavedTab>,
+    pub active_index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+    pub visits: u64,
+    pub last_visited: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bookmark {
+    pub url: String,
+    pub title: String,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Suggestion {
+    pub url: String,
+    pub title: String,
+    pub kind: &'static str, // "bookmark" or "history"
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn app_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    base.join("g-browse")
+}
+
+pub fn profile_dir() -> PathBuf {
+    app_data_dir().join("profiles").join("default")
+}
+
+pub fn downloads_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .map(|p| p.join("Downloads"))
+        .unwrap_or_else(app_data_dir)
+}
+
+pub struct Storage {
+    dir: PathBuf,
+    pub history: Vec<HistoryEntry>,
+    pub bookmarks: Vec<Bookmark>,
+}
+
+impl Storage {
+    pub fn load() -> Self {
+        let dir = app_data_dir();
+        let _ = fs::create_dir_all(&dir);
+
+        let history = load_history(&dir.join("history.json"));
+        let bookmarks = load_bookmarks(&dir.join("bookmarks.json"));
+
+        Self {
+            dir,
+            history,
+            bookmarks,
+        }
+    }
+
+    pub fn load_session(&self) -> SessionData {
+        let path = self.dir.join("session.json");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return default_session();
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return default_session();
+        };
+
+        let mut tabs = Vec::new();
+        if let Some(arr) = val.get("tabs").and_then(Value::as_array) {
+            for item in arr {
+                let Some(url) = item.get("url").and_then(Value::as_str) else {
+                    continue;
+                };
+                if url.trim().is_empty() {
+                    continue;
+                }
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("New Tab")
+                    .to_string();
+                tabs.push(SavedTab {
+                    url: url.to_string(),
+                    title,
+                });
+            }
+        }
+
+        if tabs.is_empty() {
+            return default_session();
+        }
+
+        let active_index = val
+            .get("active_index")
+            .and_then(Value::as_u64)
+            .map(|i| (i as usize).min(tabs.len().saturating_sub(1)))
+            .unwrap_or(0);
+
+        SessionData { tabs, active_index }
+    }
+
+    pub fn save_session(&self, tabs: &[SavedTab], active_index: usize) {
+        let arr: Vec<Value> = tabs
+            .iter()
+            .map(|t| json!({ "url": t.url, "title": t.title }))
+            .collect();
+        let payload = json!({
+            "active_index": active_index,
+            "tabs": arr,
+        });
+        let _ = write_json(&self.dir.join("session.json"), &payload);
+    }
+
+    pub fn record_visit(&mut self, url: &str, title: &str) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        let ts = now_secs();
+        let clean_title = if title.trim().is_empty() { url } else { title.trim() };
+
+        if let Some(entry) = self.history.iter_mut().find(|e| e.url == url) {
+            entry.visits += 1;
+            entry.last_visited = ts;
+            if !title.trim().is_empty() {
+                entry.title = clean_title.to_string();
+            }
+        } else {
+            self.history.push(HistoryEntry {
+                url: url.to_string(),
+                title: clean_title.to_string(),
+                visits: 1,
+                last_visited: ts,
+            });
+        }
+
+        self.history
+            .sort_by(|a, b| b.last_visited.cmp(&a.last_visited));
+        self.history.truncate(MAX_HISTORY_ITEMS);
+        self.save_history();
+    }
+
+    pub fn update_history_title(&mut self, url: &str, title: &str) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.history.iter_mut().find(|e| e.url == url) {
+            if entry.title != trimmed {
+                entry.title = trimmed.to_string();
+                self.save_history();
+            }
+        }
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        self.bookmarks.iter().any(|b| b.url == url)
+    }
+
+    pub fn toggle_bookmark(&mut self, url: &str, title: &str) -> bool {
+        if url.trim().is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
+            self.bookmarks.remove(pos);
+            self.save_bookmarks();
+            false
+        } else {
+            let clean_title = if title.trim().is_empty() {
+                url.to_string()
+            } else {
+                title.trim().to_string()
+            };
+            self.bookmarks.push(Bookmark {
+                url: url.to_string(),
+                title: clean_title,
+                created_at: now_secs(),
+            });
+            self.save_bookmarks();
+            true
+        }
+    }
+
+    pub fn suggest(&self, query: &str, limit: usize) -> Vec<Suggestion> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        let mut seen = Vec::new();
+
+        for bm in &self.bookmarks {
+            if bm.url.to_lowercase().contains(&q) || bm.title.to_lowercase().contains(&q) {
+                seen.push(bm.url.clone());
+                results.push(Suggestion {
+                    url: bm.url.clone(),
+                    title: bm.title.clone(),
+                    kind: "bookmark",
+                });
+                if results.len() >= limit {
+                    return results;
+                }
+            }
+        }
+
+        for entry in &self.history {
+            if seen.iter().any(|u| u == &entry.url) {
+                continue;
+            }
+            if entry.url.to_lowercase().contains(&q) || entry.title.to_lowercase().contains(&q) {
+                results.push(Suggestion {
+                    url: entry.url.clone(),
+                    title: entry.title.clone(),
+                    kind: "history",
+                });
+                if results.len() >= limit {
+                    return results;
+                }
+            }
+        }
+
+        results
+    }
+
+    fn save_history(&self) {
+        let arr: Vec<Value> = self
+            .history
+            .iter()
+            .map(|h| {
+                json!({
+                    "url": h.url,
+                    "title": h.title,
+                    "visits": h.visits,
+                    "last_visited": h.last_visited,
+                })
+            })
+            .collect();
+        let _ = write_json(&self.dir.join("history.json"), &Value::Array(arr));
+    }
+
+    fn save_bookmarks(&self) {
+        let arr: Vec<Value> = self
+            .bookmarks
+            .iter()
+            .map(|b| {
+                json!({
+                    "url": b.url,
+                    "title": b.title,
+                    "created_at": b.created_at,
+                })
+            })
+            .collect();
+        let _ = write_json(&self.dir.join("bookmarks.json"), &Value::Array(arr));
+    }
+}
+
+fn default_session() -> SessionData {
+    SessionData {
+        tabs: vec![SavedTab {
+            url: HOME_SENTINEL.to_string(),
+            title: "G-browse".to_string(),
+        }],
+        active_index: 0,
+    }
+}
+
+fn load_history(path: &PathBuf) -> Vec<HistoryEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|item| {
+            let url = item.get("url")?.as_str()?.to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&url)
+                .to_string();
+            let visits = item.get("visits").and_then(Value::as_u64).unwrap_or(1);
+            let last_visited = item.get("last_visited").and_then(Value::as_u64).unwrap_or(0);
+            Some(HistoryEntry {
+                url,
+                title,
+                visits,
+                last_visited,
+            })
+        })
+        .collect()
+}
+
+fn load_bookmarks(path: &PathBuf) -> Vec<Bookmark> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|item| {
+            let url = item.get("url")?.as_str()?.to_string();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&url)
+                .to_string();
+            let created_at = item.get("created_at").and_then(Value::as_u64).unwrap_or(0);
+            Some(Bookmark {
+                url,
+                title,
+                created_at,
+            })
+        })
+        .collect()
+}
+
+fn write_json(path: &PathBuf, value: &Value) -> std::io::Result<()> {
+    let data = serde_json::to_string_pretty(value)?;
+    fs::write(path, data)
+}

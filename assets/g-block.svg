@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="G-block shield">
+  <defs>
+    <linearGradient id="shieldBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22c55e" />
+      <stop offset="100%" stop-color="#16a34a" />
+    </linearGradient>
+  </defs>
+  <path
+    d="M32 5L11 13.5V29.5C11 43.8 19.9 56 32 59.8C44.1 56 53 43.8 53 29.5V13.5L32 5Z"
+    fill="url(#shieldBg)"
+    stroke="#15803d"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M41.5 23.5A12.2 12.2 0 1 0 44.5 31.8H32"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="5.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>
