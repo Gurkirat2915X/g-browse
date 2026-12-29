@@ -5,14 +5,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 pub const HOME_SENTINEL: &str = "g-browse://home";
+pub const SETTINGS_SENTINEL: &str = "g-browse://settings";
 const MAX_HISTORY_ITEMS: usize = 500;
 
 /// Ensures the embedded custom home page is written locally and returns its `file://` URL.
 pub fn home_page_url() -> String {
+    write_embedded_page("home.html", include_str!("../ui/dist/home.html"))
+}
+
+/// Ensures the embedded Settings/History/Bookmarks page is written locally and returns its `file://` URL.
+pub fn settings_page_url() -> String {
+    write_embedded_page("settings.html", include_str!("../ui/dist/settings.html"))
+}
+
+fn write_embedded_page(filename: &str, html: &str) -> String {
     let dir = app_data_dir();
     let _ = fs::create_dir_all(&dir);
-    let path = dir.join("home.html");
-    let _ = fs::write(&path, include_str!("../ui/dist/home.html"));
+    let path = dir.join(filename);
+    let _ = fs::write(&path, html);
 
     let normalized = path.to_string_lossy().replace('\\', "/");
     if normalized.starts_with('/') {
@@ -23,12 +33,26 @@ pub fn home_page_url() -> String {
 }
 
 pub fn is_home_url(url: &str, home_file_url: &str) -> bool {
-    let normalized = url.replace("%20", " ").replace('\\', "/").to_lowercase();
-    let expected = home_file_url
+    fn strip_q(s: &str) -> &str {
+        s.split('?').next().unwrap_or(s)
+    }
+    let normalized = strip_q(url).replace("%20", " ").replace('\\', "/").to_lowercase();
+    let expected = strip_q(home_file_url)
         .replace("%20", " ")
         .replace('\\', "/")
         .to_lowercase();
     url == HOME_SENTINEL || normalized == expected || normalized.ends_with("/g-browse/home.html")
+}
+
+pub fn is_settings_url(url: &str, settings_file_url: &str) -> bool {
+    let normalized = url.replace("%20", " ").replace('\\', "/").to_lowercase();
+    let expected = settings_file_url
+        .replace("%20", " ")
+        .replace('\\', "/")
+        .to_lowercase();
+    url == SETTINGS_SENTINEL
+        || normalized == expected
+        || normalized.ends_with("/g-browse/settings.html")
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +232,50 @@ impl Storage {
                 self.save_history();
             }
         }
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.save_history();
+    }
+
+    pub fn remove_bookmark(&mut self, url: &str) {
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
+            self.bookmarks.remove(pos);
+            self.save_bookmarks();
+        }
+    }
+
+    pub fn history_json(&self) -> Value {
+        let arr: Vec<Value> = self
+            .history
+            .iter()
+            .take(150)
+            .map(|h| {
+                json!({
+                    "url": h.url,
+                    "title": h.title,
+                    "visits": h.visits,
+                    "last_visited": h.last_visited,
+                })
+            })
+            .collect();
+        Value::Array(arr)
+    }
+
+    pub fn bookmarks_json(&self) -> Value {
+        let arr: Vec<Value> = self
+            .bookmarks
+            .iter()
+            .map(|b| {
+                json!({
+                    "url": b.url,
+                    "title": b.title,
+                    "created_at": b.created_at,
+                })
+            })
+            .collect();
+        Value::Array(arr)
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {

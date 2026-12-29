@@ -1,14 +1,16 @@
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tao::window::Window;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
-use crate::adblock::GBlockEngine;
-use crate::storage::{SavedTab, downloads_dir};
+use crate::adblock::{GBlockEngine, extract_host};
+use crate::storage::SavedTab;
 use crate::{UserEvent, content_rect};
 
-/// Injected into content pages so keyboard shortcuts work even when the webpage has focus.
+/// Injected into content pages so shortcuts, click-away popup closing,
+/// media metadata reporting, and hover link preview all work seamlessly.
 const SHORTCUT_SCRIPT: &str = r#"
 (() => {
   if (window.__gbrowseShortcutsInstalled) return;
@@ -19,6 +21,12 @@ const SHORTCUT_SCRIPT: &str = r#"
       window.ipc.postMessage(JSON.stringify({ type: "shortcut", cmd }));
     } catch (_) {}
   };
+
+  window.addEventListener("pointerdown", () => {
+    try {
+      window.ipc.postMessage(JSON.stringify({ type: "page_click" }));
+    } catch (_) {}
+  }, { capture: true, passive: true });
 
   window.addEventListener("keydown", (e) => {
     const ctrl = e.ctrlKey || e.metaKey;
@@ -32,8 +40,13 @@ const SHORTCUT_SCRIPT: &str = r#"
       else if (key === "f") { e.preventDefault(); send("find"); }
       else if (key === "d") { e.preventDefault(); send("bookmark"); }
       else if (key === "tab") { e.preventDefault(); send("next_tab"); }
+      else if (key === "=" || key === "+") { e.preventDefault(); send("zoom_in"); }
+      else if (key === "-") { e.preventDefault(); send("zoom_out"); }
+      else if (key === "0") { e.preventDefault(); send("zoom_reset"); }
+      else if (key >= "1" && key <= "9") { e.preventDefault(); send("switch_tab:" + key); }
     } else if (ctrl && e.shiftKey && !e.altKey) {
       if (key === "t") { e.preventDefault(); send("reopen_tab"); }
+      else if (key === "n") { e.preventDefault(); send("open_incognito"); }
       else if (key === "tab") { e.preventDefault(); send("prev_tab"); }
     } else if (e.altKey && !ctrl) {
       if (e.key === "ArrowLeft") { e.preventDefault(); send("back"); }
@@ -44,9 +57,65 @@ const SHORTCUT_SCRIPT: &str = r#"
     }
   }, true);
 
+  // Subtle hover link preview pill (bottom-left corner).
+  let previewEl = null;
+  const ensurePreview = () => {
+    if (previewEl) return previewEl;
+    const el = document.createElement("div");
+    el.id = "__gbrowse-link-preview";
+    el.style.cssText = [
+      "position:fixed",
+      "left:8px",
+      "bottom:8px",
+      "z-index:2147483647",
+      "max-width:55vw",
+      "padding:3px 9px",
+      "border-radius:6px",
+      "font:11px/1.4 system-ui,-apple-system,Segoe UI,sans-serif",
+      "white-space:nowrap",
+      "overflow:hidden",
+      "text-overflow:ellipsis",
+      "pointer-events:none",
+      "opacity:0",
+      "transition:opacity 100ms ease",
+      "box-shadow:0 4px 12px rgba(0,0,0,0.28)",
+      window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+        ? "background:rgba(255,255,255,0.95);color:#1f2937;border:1px solid #d1d5db"
+        : "background:rgba(20,23,29,0.94);color:#e5e7eb;border:1px solid #2c313b"
+    ].join(";");
+    (document.body || document.documentElement)?.appendChild(el);
+    previewEl = el;
+    return el;
+  };
+
+  document.addEventListener("mouseover", (e) => {
+    const a = e.target?.closest?.("a[href]");
+    if (a && a.href && !a.href.startsWith("javascript:")) {
+      const el = ensurePreview();
+      el.textContent = a.href;
+      el.style.opacity = "1";
+    }
+  }, { passive: true });
+
+  document.addEventListener("mouseout", (e) => {
+    const a = e.target?.closest?.("a[href]");
+    if (a && previewEl) {
+      previewEl.style.opacity = "0";
+    }
+  }, { passive: true });
+
   // Report actual media title/artist/artwork for Windows Now Playing (SMTC).
   let lastMetaKey = "";
   const pickArtwork = () => {
+    // On YouTube, always use the guaranteed real JPEG thumbnail endpoint
+    // (mediaSession artwork on YouTube is often AVIF/WebP, which Windows SMTC ignores).
+    try {
+      const u = new URL(location.href);
+      if (u.hostname.endsWith("youtube.com")) {
+        const vid = u.searchParams.get("v");
+        if (vid) return `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+      }
+    } catch (_) {}
     const arts = navigator.mediaSession?.metadata?.artwork;
     if (Array.isArray(arts) && arts.length > 0) {
       const sorted = [...arts].sort((a, b) => {
@@ -54,10 +123,15 @@ const SHORTCUT_SCRIPT: &str = r#"
         const bw = parseInt((b.sizes || "0").split("x")[0], 10) || 0;
         return bw - aw;
       });
-      if (sorted[0]?.src) return sorted[0].src;
+      const safe = sorted.find(
+        (a) => a?.src && !a.src.includes(".webp") && !a.src.includes(".avif") && !a.src.includes("vi_webp")
+      );
+      if (safe?.src) return safe.src;
     }
     const og = document.querySelector('meta[property="og:image"]');
-    if (og?.content) return og.content;
+    if (og?.content && !og.content.includes(".webp") && !og.content.includes(".avif")) {
+      return og.content;
+    }
     return "";
   };
 
@@ -90,6 +164,11 @@ pub struct Tab {
     pub title: String,
     pub is_loading: bool,
     pub is_playing_audio: bool,
+    pub is_muted: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub zoom: f64,
+    pub last_active: Instant,
     pub media_title: String,
     pub media_artist: String,
     pub media_artwork: String,
@@ -100,6 +179,9 @@ pub struct Tab {
 
 #[cfg(target_os = "windows")]
 fn detect_windows_theme() -> wry::Theme {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let output = std::process::Command::new("reg")
         .args([
             "query",
@@ -107,6 +189,7 @@ fn detect_windows_theme() -> wry::Theme {
             "/v",
             "AppsUseLightTheme",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     if let Ok(out) = output {
@@ -121,19 +204,76 @@ fn detect_windows_theme() -> wry::Theme {
     wry::Theme::Auto
 }
 
-pub fn with_system_theme<'a>(builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
+pub fn with_system_theme<'a>(builder: WebViewBuilder<'a>, incognito: bool) -> WebViewBuilder<'a> {
     #[cfg(target_os = "windows")]
     {
         use wry::WebViewBuilderExtWindows;
+        let theme = if incognito {
+            wry::Theme::Dark
+        } else {
+            detect_windows_theme()
+        };
+        // Match background color to OS theme (or deep purple for Incognito) so tabs never flash white.
+        let bg = if incognito {
+            (22, 16, 36, 255)
+        } else {
+            match theme {
+                wry::Theme::Light => (244, 246, 249, 255),
+                _ => (17, 19, 24, 255),
+            }
+        };
         // Disable WebView2's built-in SMTC so G-browse owns the Windows "Now Playing" card.
         builder
-            .with_theme(detect_windows_theme())
+            .with_theme(theme)
+            .with_background_color(bg)
+            .with_incognito(incognito)
             .with_additional_browser_args("--disable-features=HardwareMediaKeyHandling")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        builder
+        let bg = if incognito {
+            (22, 16, 36, 255)
+        } else {
+            (17, 19, 24, 255)
+        };
+        builder.with_background_color(bg).with_incognito(incognito)
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_webview_muted(wv: &WebView, muted: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    if let Ok(core8) = wv.webview().cast::<ICoreWebView2_8>() {
+        unsafe {
+            let _ = core8.SetIsMuted(muted);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_webview_muted(_wv: &WebView, _muted: bool) {}
+
+#[cfg(target_os = "windows")]
+pub fn query_nav_state(wv: &WebView) -> (bool, bool) {
+    use windows_core::BOOL;
+    use wry::WebViewExtWindows;
+
+    let core = wv.webview();
+    let mut back = BOOL::default();
+    let mut fwd = BOOL::default();
+    unsafe {
+        let _ = core.CanGoBack(&mut back);
+        let _ = core.CanGoForward(&mut fwd);
+    }
+    (back.as_bool(), fwd.as_bool())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_nav_state(_wv: &WebView) -> (bool, bool) {
+    (true, true)
 }
 
 #[cfg(target_os = "windows")]
@@ -203,6 +343,14 @@ fn attach_audio_listener(
 ) {
 }
 
+fn favicon_for(url: &str) -> Option<String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let host = extract_host(url)?;
+    Some(format!("https://www.google.com/s2/favicons?sz=32&domain={host}"))
+}
+
 pub struct TabManager {
     next_id: u64,
     pub tabs: Vec<Tab>,
@@ -230,6 +378,11 @@ impl TabManager {
             title,
             is_loading: false,
             is_playing_audio: false,
+            is_muted: false,
+            can_go_back: false,
+            can_go_forward: false,
+            zoom: 1.0,
+            last_active: Instant::now(),
             media_title: String::new(),
             media_artist: String::new(),
             media_artwork: String::new(),
@@ -252,7 +405,42 @@ impl TabManager {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// Creates the underlying WebView for a lazy/uninitialized tab when it is first viewed.
+    /// Reorders a tab via drag-and-drop while keeping `active_index` pointing to the same tab.
+    pub fn reorder(&mut self, from_id: u64, to_id: u64) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let active_id = self.active_tab().map(|t| t.id);
+        let (Some(from_idx), Some(to_idx)) =
+            (self.find_index_by_id(from_id), self.find_index_by_id(to_id))
+        else {
+            return false;
+        };
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(to_idx, tab);
+        if let Some(aid) = active_id
+            && let Some(new_active) = self.find_index_by_id(aid)
+        {
+            self.active_index = new_active;
+        }
+        true
+    }
+
+    /// Unloads silent, inactive tabs that have not been touched for `max_idle`.
+    pub fn hibernate_inactive(&mut self, max_idle: Duration) {
+        let now = Instant::now();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i == self.active_index || tab.is_playing_audio || tab.is_loading {
+                continue;
+            }
+            if tab.webview.is_some() && now.duration_since(tab.last_active) >= max_idle {
+                tab.webview = None;
+            }
+        }
+    }
+
+    /// Creates the underlying WebView for a lazy/hibernated tab when it is first viewed.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_webview(
         &mut self,
         index: usize,
@@ -260,6 +448,9 @@ impl TabManager {
         web_context: &mut WebContext,
         proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
         gblock: &GBlockEngine,
+        last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
+        download_ops: &crate::downloads::DownloadOps,
+        incognito: bool,
         bounds: Rect,
     ) -> wry::Result<()> {
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -277,21 +468,31 @@ impl TabManager {
         let load_proxy = proxy.clone();
         let new_tab_proxy = proxy.clone();
         let ipc_proxy = proxy.clone();
-        let dl_start_proxy = proxy.clone();
-        let dl_done_proxy = proxy.clone();
 
-        let webview = with_system_theme(WebViewBuilder::new_with_web_context(web_context))
+        let webview = with_system_theme(WebViewBuilder::new_with_web_context(web_context), incognito)
             .with_url(&initial_url)
             .with_bounds(bounds)
             .with_initialization_script(SHORTCUT_SCRIPT)
             .with_ipc_handler(move |req| {
-                // Only forward whitelisted shortcut & media metadata messages from content pages.
+                // Only forward whitelisted shortcut, click-away, & media metadata messages.
                 if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
                     match val.get("type").and_then(Value::as_str) {
+                        Some("page_click") => {
+                            let _ = ipc_proxy.send_event(UserEvent::ClosePopups);
+                        }
                         Some("shortcut") => {
                             if let Some(cmd) = val.get("cmd").and_then(Value::as_str) {
                                 let _ = ipc_proxy.send_event(UserEvent::Shortcut(cmd.to_string()));
                             }
+                        }
+                        Some("request_settings_data")
+                        | Some("open_filters")
+                        | Some("open_downloads_folder")
+                        | Some("clear_history")
+                        | Some("remove_bookmark")
+                        | Some("check_updates")
+                        | Some("install_update") => {
+                            let _ = ipc_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
                         }
                         Some("media_meta") => {
                             let title = val
@@ -339,52 +540,41 @@ impl TabManager {
                 let _ = new_tab_proxy.send_event(UserEvent::OpenInNewTab(url));
                 wry::NewWindowResponse::Deny
             })
-            .with_download_started_handler(move |url, dest| {
-                let filename = url
-                    .split('/')
-                    .next_back()
-                    .and_then(|s| s.split('?').next())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("download");
-                let dl_dir = downloads_dir();
-                let _ = std::fs::create_dir_all(&dl_dir);
-                *dest = dl_dir.join(filename);
-                let _ = dl_start_proxy.send_event(UserEvent::DownloadStatus {
-                    text: format!("Downloading {filename}..."),
-                    done: false,
-                });
-                true
-            })
-            .with_download_completed_handler(move |_url, path, success| {
-                let label = path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".to_string());
-                let text = if success {
-                    format!("Saved {label}")
-                } else {
-                    format!("Failed: {label}")
-                };
-                let _ = dl_done_proxy.send_event(UserEvent::DownloadStatus { text, done: true });
-            })
             .build_as_child(window)?;
 
         attach_audio_listener(&webview, tab_id, proxy.clone());
         #[cfg(target_os = "windows")]
-        crate::adblock::windows::attach_gblock(
-            &webview,
-            tab_id,
-            gblock.clone(),
-            tab.shared_url.clone(),
-            proxy.clone(),
-        );
+        {
+            use tao::platform::windows::WindowExtWindows;
+            crate::adblock::windows::attach_gblock(
+                &webview,
+                tab_id,
+                gblock.clone(),
+                tab.shared_url.clone(),
+                proxy.clone(),
+            );
+            crate::downloads::attach_downloads(
+                &webview,
+                window.hwnd(),
+                last_download_dir.clone(),
+                download_ops.clone(),
+                proxy.clone(),
+            );
+        }
         #[cfg(not(target_os = "windows"))]
-        let _ = gblock;
+        let _ = (gblock, last_download_dir, download_ops);
+
+        if tab.is_muted {
+            set_webview_muted(&webview, true);
+        }
+        if (tab.zoom - 1.0).abs() > 0.01 {
+            let _ = webview.zoom(tab.zoom);
+        }
         tab.webview = Some(webview);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn activate(
         &mut self,
         index: usize,
@@ -392,6 +582,9 @@ impl TabManager {
         web_context: &mut WebContext,
         proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
         gblock: &GBlockEngine,
+        last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
+        download_ops: &crate::downloads::DownloadOps,
+        incognito: bool,
         bounds: Rect,
     ) -> wry::Result<()> {
         if index >= self.tabs.len() {
@@ -399,8 +592,29 @@ impl TabManager {
         }
 
         // Ensure the target tab's webview exists (lazy creation).
-        self.ensure_webview(index, window, web_context, proxy, gblock, bounds)?;
+        self.ensure_webview(
+            index,
+            window,
+            web_context,
+            proxy,
+            gblock,
+            last_download_dir,
+            download_ops,
+            incognito,
+            bounds,
+        )?;
         self.active_index = index;
+        if let Some(t) = self.tabs.get_mut(index) {
+            t.last_active = Instant::now();
+            if let Some(wv) = &t.webview {
+                let (back, fwd) = query_nav_state(wv);
+                t.can_go_back = back;
+                t.can_go_forward = fwd;
+            }
+        }
+
+        // Auto-hibernate silent inactive tabs untouched for 30+ minutes.
+        self.hibernate_inactive(Duration::from_secs(30 * 60));
 
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Some(wv) = &tab.webview {
@@ -475,8 +689,10 @@ impl TabManager {
                     "id": t.id,
                     "title": if t.title.trim().is_empty() { "New Tab" } else { t.title.as_str() },
                     "url": t.url,
+                    "favicon": favicon_for(&t.url),
                     "is_loading": t.is_loading,
                     "is_playing_audio": t.is_playing_audio,
+                    "is_muted": t.is_muted,
                     "lazy": t.webview.is_none(),
                 })
             })

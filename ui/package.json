@@ -6,10 +6,14 @@
   "scripts": {
     "build:toolbar": "vite build --mode toolbar",
     "build:home": "vite build --mode home",
-    "build": "bun run build:toolbar && bun run build:home",
+    "build:gblock": "vite build --mode gblock",
+    "build:downloads": "vite build --mode downloads",
+    "build:settings": "vite build --mode settings",
+    "build": "bun run build:toolbar && bun run build:home && bun run build:gblock && bun run build:downloads && bun run build:settings",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "lucide-solid": "^1.96.0",
     "solid-js": "^1.9.5"
   },
   "devDependencies": {

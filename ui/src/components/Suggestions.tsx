@@ -1,4 +1,5 @@
 import { For } from "solid-js";
+import { History, Star } from "lucide-solid";
 import type { SuggestionItem } from "../ipc";
 
 interface SuggestionsProps {
@@ -28,7 +29,11 @@ export function Suggestions(props: SuggestionsProps) {
                 history: item.kind === "history",
               }}
             >
-              {item.kind === "bookmark" ? "\u2605" : "\u{1F550}"}
+              {item.kind === "bookmark" ? (
+                <Star size={12} stroke-width={2} fill="currentColor" />
+              ) : (
+                <History size={12} stroke-width={2} />
+              )}
             </span>
             <span class="suggestion-title">{item.title || item.url}</span>
             <span class="suggestion-url">{item.url}</span>

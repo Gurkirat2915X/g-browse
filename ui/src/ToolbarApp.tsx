@@ -1,6 +1,5 @@
 import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import { FindBar } from "./components/FindBar";
-import { GBlockMenu } from "./components/GBlockMenu";
 import { NavBar } from "./components/NavBar";
 import { Suggestions } from "./components/Suggestions";
 import { TabStrip } from "./components/TabStrip";
@@ -8,7 +7,6 @@ import { postIpc, type SuggestionItem, type TabItem } from "./ipc";
 
 const BASE_HEIGHT = 82;
 const FIND_HEIGHT = 38;
-const GBLOCK_PANEL_HEIGHT = 286;
 
 export function ToolbarApp() {
   const [tabs, setTabs] = createSignal<TabItem[]>([]);
@@ -16,12 +14,12 @@ export function ToolbarApp() {
   const [url, setUrl] = createSignal("");
   const [isLoading, setIsLoading] = createSignal(false);
   const [isBookmarked, setIsBookmarked] = createSignal(false);
+  const [incognito, setIncognito] = createSignal(false);
+  const [canGoBack, setCanGoBack] = createSignal(false);
+  const [canGoForward, setCanGoForward] = createSignal(false);
 
   const [gblockEnabled, setGblockEnabled] = createSignal(true);
   const [gblockCount, setGblockCount] = createSignal(0);
-  const [gblockHost, setGblockHost] = createSignal("this site");
-  const [gblockRules, setGblockRules] = createSignal(0);
-  const [gblockOpen, setGblockOpen] = createSignal(false);
 
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
@@ -29,6 +27,7 @@ export function ToolbarApp() {
   const [suggestions, setSuggestions] = createSignal<SuggestionItem[]>([]);
   const [selectedSuggestion, setSelectedSuggestion] = createSignal(-1);
 
+  const [activeDownloads, setActiveDownloads] = createSignal(0);
   const [downloadText, setDownloadText] = createSignal<string | null>(null);
   const [downloadDone, setDownloadDone] = createSignal(false);
 
@@ -44,7 +43,7 @@ export function ToolbarApp() {
 
   const openFind = () => {
     closeSuggestions();
-    setGblockOpen(false);
+    postIpc({ type: "gblock_popup_close" });
     setFindOpen(true);
     setTimeout(() => {
       findInputEl?.focus();
@@ -63,14 +62,12 @@ export function ToolbarApp() {
     if (findOpen()) height += FIND_HEIGHT;
     const count = suggestions().length;
     if (count > 0) height += Math.min(count * 32 + 12, 204);
-    if (gblockOpen()) height += GBLOCK_PANEL_HEIGHT;
     postIpc({ type: "toolbar_height", height });
   });
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && gblockOpen()) {
-      setGblockOpen(false);
-      return;
+    if (e.key === "Escape") {
+      postIpc({ type: "gblock_popup_close" });
     }
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
@@ -96,11 +93,23 @@ export function ToolbarApp() {
       } else if (key === "tab") {
         e.preventDefault();
         postIpc({ type: "next_tab" });
+      } else if (key === "=" || key === "+") {
+        e.preventDefault();
+        postIpc({ type: "zoom_in" });
+      } else if (key === "-") {
+        e.preventDefault();
+        postIpc({ type: "zoom_out" });
+      } else if (key === "0") {
+        e.preventDefault();
+        postIpc({ type: "zoom_reset" });
       }
     } else if (ctrl && e.shiftKey && !e.altKey) {
       if (key === "t") {
         e.preventDefault();
         postIpc({ type: "reopen_tab" });
+      } else if (key === "n") {
+        e.preventDefault();
+        postIpc({ type: "open_incognito" });
       } else if (key === "tab") {
         e.preventDefault();
         postIpc({ type: "prev_tab" });
@@ -141,6 +150,21 @@ export function ToolbarApp() {
       setIsBookmarked(Boolean(bookmarked));
     };
 
+    window.__gbrowseSetNavState = (back, fwd) => {
+      setCanGoBack(Boolean(back));
+      setCanGoForward(Boolean(fwd));
+    };
+
+    window.__gbrowseSetIncognito = (on) => {
+      const enabled = Boolean(on);
+      setIncognito(enabled);
+      if (enabled) {
+        document.documentElement.dataset.incognito = "true";
+      } else {
+        delete document.documentElement.dataset.incognito;
+      }
+    };
+
     window.__gbrowseFocusUrl = focusUrl;
     window.__gbrowseOpenFind = openFind;
 
@@ -153,6 +177,10 @@ export function ToolbarApp() {
       setSelectedSuggestion(-1);
     };
 
+    window.__gbrowseSetActiveDownloads = (count) => {
+      setActiveDownloads(count || 0);
+    };
+
     window.__gbrowseDownloadStatus = (text, done) => {
       clearTimeout(dlTimer);
       setDownloadText(text);
@@ -162,13 +190,9 @@ export function ToolbarApp() {
       }
     };
 
-    window.__gblockUpdate = (enabled, count, host, rulesCount) => {
+    window.__gblockUpdate = (enabled, count) => {
       setGblockEnabled(Boolean(enabled));
       setGblockCount(count || 0);
-      if (host) setGblockHost(host);
-      if (typeof rulesCount === "number" && rulesCount > 0) {
-        setGblockRules(rulesCount);
-      }
     };
   });
 
@@ -234,8 +258,11 @@ export function ToolbarApp() {
       <TabStrip
         tabs={tabs()}
         activeId={activeId()}
+        incognito={incognito()}
         onSelect={(id) => postIpc({ type: "select_tab", id })}
         onClose={(id) => postIpc({ type: "close_tab", id })}
+        onToggleMute={(id) => postIpc({ type: "toggle_mute", id })}
+        onReorder={(from_id, to_id) => postIpc({ type: "reorder_tab", from_id, to_id })}
         onNewTab={() => postIpc({ type: "new_tab" })}
         onMinimize={() => postIpc({ type: "win_minimize" })}
         onMaximize={() => postIpc({ type: "win_maximize" })}
@@ -247,8 +274,11 @@ export function ToolbarApp() {
         url={url()}
         isLoading={isLoading()}
         isBookmarked={isBookmarked()}
+        canGoBack={canGoBack()}
+        canGoForward={canGoForward()}
         gblockEnabled={gblockEnabled()}
         gblockCount={gblockCount()}
+        activeDownloads={activeDownloads()}
         downloadText={downloadText()}
         downloadDone={downloadDone()}
         setInputRef={(el) => {
@@ -268,12 +298,20 @@ export function ToolbarApp() {
           e.stopPropagation();
           closeSuggestions();
           setFindOpen(false);
-          setGblockOpen((open) => !open);
+          postIpc({ type: "gblock_popup_toggle" });
+        }}
+        onToggleDownloadsPanel={(e) => {
+          e.stopPropagation();
+          closeSuggestions();
+          setFindOpen(false);
+          postIpc({ type: "downloads_popup_toggle" });
         }}
         onToggleFind={() => {
           if (findOpen()) setFindOpen(false);
           else openFind();
         }}
+        onOpenIncognito={() => postIpc({ type: "open_incognito" })}
+        onOpenSettings={() => postIpc({ type: "open_settings" })}
         onDismissDownload={() => setDownloadText(null)}
       />
 
@@ -297,25 +335,6 @@ export function ToolbarApp() {
           items={suggestions()}
           selectedIndex={selectedSuggestion()}
           onPick={navigateTo}
-        />
-      </Show>
-
-      <Show when={gblockOpen()}>
-        <GBlockMenu
-          enabled={gblockEnabled()}
-          count={gblockCount()}
-          host={gblockHost()}
-          rulesCount={gblockRules()}
-          onToggleSite={() => postIpc({ type: "toggle_gblock" })}
-          onReload={() => {
-            postIpc({ type: "reload" });
-            setGblockOpen(false);
-          }}
-          onEditFilters={() => {
-            postIpc({ type: "open_filters" });
-            setGblockOpen(false);
-          }}
-          onClose={() => setGblockOpen(false)}
         />
       </Show>
     </div>

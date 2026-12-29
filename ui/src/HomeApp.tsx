@@ -1,4 +1,5 @@
-import { For, createSignal } from "solid-js";
+import { For, Show, createSignal, onMount } from "solid-js";
+import { Search, VenetianMask } from "lucide-solid";
 import { Logo } from "./components/Logo";
 
 const SHORTCUTS = [
@@ -10,6 +11,25 @@ const SHORTCUTS = [
 
 export function HomeApp() {
   const [query, setQuery] = createSignal("");
+  const [incognito, setIncognito] = createSignal(
+    new URLSearchParams(window.location.search).get("incognito") === "1"
+  );
+
+  const applyTheme = (on: boolean) => {
+    setIncognito(on);
+    if (on) {
+      document.documentElement.dataset.incognito = "true";
+      document.title = "G-browse Incognito";
+    } else {
+      delete document.documentElement.dataset.incognito;
+      document.title = "G-browse";
+    }
+  };
+
+  onMount(() => {
+    applyTheme(incognito());
+    window.__gbrowseSetIncognito = (on) => applyTheme(Boolean(on));
+  });
 
   const handleSubmit = (e: SubmitEvent) => {
     const value = query().trim();
@@ -30,10 +50,20 @@ export function HomeApp() {
     <div class="home-page">
       <main class="container">
         <div class="home-brand">
-          <Logo />
+          <Show when={incognito()} fallback={<Logo />}>
+            <span class="incognito-hero" aria-hidden="true">
+              <VenetianMask size={34} stroke-width={1.9} />
+            </span>
+          </Show>
           <div class="brand-text">
-            <span class="brand-name">G-browse</span>
-            <span class="brand-sub">Fast. Minimal. Yours.</span>
+            <span class="brand-name">
+              {incognito() ? "G-browse Incognito" : "G-browse"}
+            </span>
+            <span class="brand-sub">
+              {incognito()
+                ? "Private browsing — no history or cookies saved."
+                : "Fast. Minimal. Yours."}
+            </span>
           </div>
         </div>
 
@@ -43,7 +73,9 @@ export function HomeApp() {
           method="get"
           onSubmit={handleSubmit}
         >
-          <span class="search-icon">&#8981;</span>
+          <span class="search-icon">
+            <Search size={18} stroke-width={2} />
+          </span>
           <input
             name="q"
             class="search-input"
@@ -70,7 +102,9 @@ export function HomeApp() {
           </For>
         </div>
 
-        <div class="powered">Powered by Google Search</div>
+        <div class="powered">
+          {incognito() ? "Protected by G-block · Powered by Google Search" : "Powered by Google Search"}
+        </div>
       </main>
     </div>
   );

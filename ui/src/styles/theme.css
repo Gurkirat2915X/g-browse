@@ -53,6 +53,34 @@
   }
 }
 
+/* Purple theme override for Incognito windows */
+:root[data-incognito="true"] {
+  color-scheme: dark;
+  --bg-base: #161024;
+  --bg-strip: #100b1b;
+  --bg-nav: #1d1530;
+  --bg-tab: #191229;
+  --bg-tab-hover: #251a3d;
+  --bg-input: #140e21;
+  --bg-panel: #1a122b;
+  --bg-hover: #2d2049;
+  --border: #3a2a5e;
+  --border-soft: #2a1e44;
+  --border-input: #3e2e63;
+  --text: #f0eaff;
+  --text-strong: #ffffff;
+  --text-muted: #b7a6db;
+  --text-icon: #ccbded;
+  --text-dim: #8f7db8;
+  --accent: #a855f7;
+  --dl-bg: #2e1d52;
+  --dl-fg: #d8b4fe;
+  --dl-done-bg: #1e2d3b;
+  --dl-done-fg: #c084fc;
+  --shield-on: #c084fc;
+  --shield-on-bg: rgba(192, 132, 252, 0.16);
+}
+
 * {
   box-sizing: border-box;
   margin: 0;

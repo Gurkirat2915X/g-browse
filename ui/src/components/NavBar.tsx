@@ -1,12 +1,29 @@
 import { Show } from "solid-js";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Download,
+  Globe,
+  Home,
+  Lock,
+  RotateCw,
+  Search,
+  Settings,
+  Star,
+  VenetianMask,
+  X,
+} from "lucide-solid";
 import { GBlockIcon } from "./GBlockIcon";
 
 interface NavBarProps {
   url: string;
   isLoading: boolean;
   isBookmarked: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
   gblockEnabled: boolean;
   gblockCount: number;
+  activeDownloads: number;
   downloadText: string | null;
   downloadDone: boolean;
   setInputRef: (el: HTMLInputElement) => void;
@@ -21,18 +38,35 @@ interface NavBarProps {
   onHome: () => void;
   onToggleBookmark: () => void;
   onToggleGBlockPanel: (e: MouseEvent) => void;
+  onToggleDownloadsPanel: (e: MouseEvent) => void;
   onToggleFind: () => void;
+  onOpenIncognito: () => void;
+  onOpenSettings: () => void;
   onDismissDownload: () => void;
 }
 
 export function NavBar(props: NavBarProps) {
+  const isSecure = () => props.url.startsWith("https://");
+
   return (
     <div class="navbar">
-      <button type="button" class="icon-btn" title="Back (Alt+Left)" onClick={props.onBack}>
-        &#8592;
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={!props.canGoBack}
+        title="Back (Alt+Left)"
+        onClick={props.onBack}
+      >
+        <ArrowLeft size={16} stroke-width={2} />
       </button>
-      <button type="button" class="icon-btn" title="Forward (Alt+Right)" onClick={props.onForward}>
-        &#8594;
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={!props.canGoForward}
+        title="Forward (Alt+Right)"
+        onClick={props.onForward}
+      >
+        <ArrowRight size={16} stroke-width={2} />
       </button>
       <button
         type="button"
@@ -40,10 +74,10 @@ export function NavBar(props: NavBarProps) {
         title={props.isLoading ? "Stop" : "Reload (Ctrl+R)"}
         onClick={props.onReloadOrStop}
       >
-        {props.isLoading ? "\u2715" : "\u21BB"}
+        {props.isLoading ? <X size={16} stroke-width={2} /> : <RotateCw size={15} stroke-width={2} />}
       </button>
       <button type="button" class="icon-btn" title="Home" onClick={props.onHome}>
-        &#8962;
+        <Home size={15} stroke-width={2} />
       </button>
 
       <form
@@ -53,6 +87,14 @@ export function NavBar(props: NavBarProps) {
           props.onUrlSubmit();
         }}
       >
+        <Show when={props.url.length > 0}>
+          <span
+            classList={{ "url-lock": true, secure: isSecure() }}
+            title={isSecure() ? "Secure connection (HTTPS)" : "Not HTTPS"}
+          >
+            {isSecure() ? <Lock size={12} stroke-width={2.2} /> : <Globe size={12} stroke-width={2} />}
+          </span>
+        </Show>
         <input
           ref={props.setInputRef}
           class="url-input"
@@ -72,7 +114,11 @@ export function NavBar(props: NavBarProps) {
           title="Bookmark page (Ctrl+D)"
           onClick={props.onToggleBookmark}
         >
-          {props.isBookmarked ? "\u2605" : "\u2606"}
+          <Star
+            size={14}
+            stroke-width={2}
+            fill={props.isBookmarked ? "currentColor" : "none"}
+          />
         </button>
       </form>
 
@@ -90,8 +136,33 @@ export function NavBar(props: NavBarProps) {
         <span>{props.gblockEnabled ? String(props.gblockCount) : "OFF"}</span>
       </button>
 
+      <button
+        type="button"
+        class="icon-btn dl-nav-btn"
+        title="Downloads"
+        onClick={props.onToggleDownloadsPanel}
+      >
+        <Download size={15} stroke-width={2} />
+        <Show when={props.activeDownloads > 0}>
+          <span class="dl-badge">{props.activeDownloads}</span>
+        </Show>
+      </button>
+
       <button type="button" class="icon-btn" title="Find in page (Ctrl+F)" onClick={props.onToggleFind}>
-        &#8981;
+        <Search size={15} stroke-width={2} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        title="New Incognito window (Ctrl+Shift+N)"
+        onClick={props.onOpenIncognito}
+      >
+        <VenetianMask size={15} stroke-width={2} />
+      </button>
+
+      <button type="button" class="icon-btn" title="Settings, History & Bookmarks" onClick={props.onOpenSettings}>
+        <Settings size={15} stroke-width={2} />
       </button>
 
       <Show when={props.downloadText}>

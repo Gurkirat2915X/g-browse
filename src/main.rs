@@ -1,7 +1,13 @@
 mod adblock;
+mod downloads;
 mod media;
 mod storage;
 mod tabs;
+mod updater;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tao::{
@@ -13,11 +19,36 @@ use tao::{
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use adblock::GBlockEngine;
+use downloads::{DownloadManager, DownloadOps, reveal_in_explorer};
 use media::{MediaCommand, MediaController};
-use storage::{HOME_SENTINEL, Storage, home_page_url, is_home_url, profile_dir};
+use storage::{
+    HOME_SENTINEL, SETTINGS_SENTINEL, Storage, downloads_dir, home_page_url, is_home_url,
+    is_settings_url, profile_dir, settings_page_url,
+};
 use tabs::TabManager;
+use updater::{CURRENT_VERSION, ReleaseInfo, UpdateStatus};
 
 const BASE_TOOLBAR_HEIGHT: f64 = 82.0;
+const GBLOCK_POPUP_WIDTH: f64 = 296.0;
+const GBLOCK_POPUP_HEIGHT: f64 = 264.0;
+const DOWNLOADS_POPUP_WIDTH: f64 = 330.0;
+const DOWNLOADS_POPUP_HEIGHT: f64 = 320.0;
+
+fn gblock_popup_rect(window_width: f64, toolbar_height: f64) -> Rect {
+    let x = (window_width - GBLOCK_POPUP_WIDTH - 10.0).max(8.0);
+    Rect {
+        position: LogicalPosition::new(x, toolbar_height + 4.0).into(),
+        size: LogicalSize::new(GBLOCK_POPUP_WIDTH, GBLOCK_POPUP_HEIGHT).into(),
+    }
+}
+
+fn downloads_popup_rect(window_width: f64, toolbar_height: f64) -> Rect {
+    let x = (window_width - DOWNLOADS_POPUP_WIDTH - 10.0).max(8.0);
+    Rect {
+        position: LogicalPosition::new(x, toolbar_height + 4.0).into(),
+        size: LogicalSize::new(DOWNLOADS_POPUP_WIDTH, DOWNLOADS_POPUP_HEIGHT).into(),
+    }
+}
 
 #[derive(Debug)]
 pub enum UserEvent {
@@ -47,20 +78,40 @@ pub enum UserEvent {
         artwork: String,
     },
     MediaCommand(MediaCommand),
+    ArtworkFetched {
+        url: String,
+        path: std::path::PathBuf,
+    },
     AdBlocked {
         tab_id: u64,
     },
     OpenInNewTab(String),
-    DownloadStatus {
-        text: String,
-        done: bool,
+    DownloadStarted {
+        id: u64,
+        path: PathBuf,
+        total_bytes: u64,
     },
+    DownloadProgress {
+        id: u64,
+        received_bytes: u64,
+        total_bytes: u64,
+    },
+    DownloadFinished {
+        id: u64,
+        state: &'static str,
+    },
+    UpdateCheckResult(UpdateStatus),
+    UpdateInstalled,
+    ClosePopups,
 }
 
-fn normalize_url(input: &str, home_file_url: &str) -> String {
+fn normalize_url(input: &str, home_file_url: &str, settings_file_url: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(HOME_SENTINEL) {
         return home_file_url.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(SETTINGS_SENTINEL) {
+        return settings_file_url.to_string();
     }
 
     if trimmed.starts_with("http://")
@@ -104,17 +155,26 @@ pub fn content_rect(width: f64, height: f64, toolbar_height: f64) -> Rect {
 
 fn sync_toolbar(
     toolbar: &WebView,
+    gblock_popup: &WebView,
     manager: &TabManager,
     storage: &Storage,
     gblock: &GBlockEngine,
     home_file_url: &str,
+    settings_file_url: &str,
 ) {
     if let Ok(payload) = serde_json::to_string(&manager.tabs_json()) {
         let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetTabs({payload});"));
     }
     if let Some(active) = manager.active_tab() {
         let on_home = is_home_url(&active.url, home_file_url);
-        let display_url = if on_home { "" } else { active.url.as_str() };
+        let on_settings = is_settings_url(&active.url, settings_file_url);
+        let display_url = if on_home {
+            ""
+        } else if on_settings {
+            SETTINGS_SENTINEL
+        } else {
+            active.url.as_str()
+        };
         if let Ok(url) = serde_json::to_string(display_url) {
             let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetUrl({url});"));
         }
@@ -126,7 +186,10 @@ fn sync_toolbar(
             "false"
         };
         let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetBookmarked({bookmarked});"));
-        let shield_enabled = if on_home || gblock.is_site_enabled(&active.url) {
+        let back = if active.can_go_back { "true" } else { "false" };
+        let fwd = if active.can_go_forward { "true" } else { "false" };
+        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetNavState({back}, {fwd});"));
+        let shield_enabled = if on_home || on_settings || gblock.is_site_enabled(&active.url) {
             "true"
         } else {
             "false"
@@ -134,25 +197,62 @@ fn sync_toolbar(
         let blocked = active.blocked_count;
         let host = if on_home {
             "G-browse home".to_string()
+        } else if on_settings {
+            "G-browse settings".to_string()
         } else {
             adblock::extract_host(&active.url).unwrap_or_else(|| "this site".to_string())
         };
         let host_json = serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".to_string());
         let rules_count = gblock.rules_count();
-        let _ = toolbar.evaluate_script(&format!(
+        let script = format!(
             "window.__gblockUpdate({shield_enabled}, {blocked}, {host_json}, {rules_count});"
-        ));
+        );
+        let _ = toolbar.evaluate_script(&script);
+        let _ = gblock_popup.evaluate_script(&script);
+    }
+}
+
+fn push_settings_data(
+    manager: &TabManager,
+    storage: &Storage,
+    gblock: &GBlockEngine,
+    settings_file_url: &str,
+) {
+    let payload = json!({
+        "version": CURRENT_VERSION,
+        "history": storage.history_json(),
+        "bookmarks": storage.bookmarks_json(),
+        "gblock_rules": gblock.rules_count(),
+        "downloads_dir": downloads_dir().to_string_lossy(),
+    });
+    let Ok(encoded) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let script = format!("window.__gbrowseSetSettingsData && window.__gbrowseSetSettingsData({encoded});");
+    for tab in &manager.tabs {
+        if is_settings_url(&tab.url, settings_file_url)
+            && let Some(wv) = &tab.webview
+        {
+            let _ = wv.evaluate_script(&script);
+        }
     }
 }
 
 fn main() -> wry::Result<()> {
+    updater::cleanup_old_binary();
+    let incognito = std::env::args().any(|a| a == "--incognito");
+    let mut pending_update: Option<ReleaseInfo> = None;
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let window_icon = Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok();
 
     let window = WindowBuilder::new()
-        .with_title("G-browse")
+        .with_title(if incognito {
+            "G-browse Incognito"
+        } else {
+            "G-browse"
+        })
         .with_decorations(false)
         .with_window_icon(window_icon)
         .with_inner_size(LogicalSize::new(1240.0, 820.0))
@@ -164,7 +264,7 @@ fn main() -> wry::Result<()> {
 
     // Top chrome (logo, tab strip, navigation bar, find bar, autocomplete dropdown)
     let toolbar_proxy = proxy.clone();
-    let toolbar = tabs::with_system_theme(WebViewBuilder::new())
+    let toolbar = tabs::with_system_theme(WebViewBuilder::new(), incognito)
         .with_html(include_str!("../ui/dist/toolbar.html"))
         .with_bounds(toolbar_rect(initial_size.width, current_toolbar_height))
         .with_ipc_handler(move |req| {
@@ -172,8 +272,46 @@ fn main() -> wry::Result<()> {
         })
         .build_as_child(&window)?;
 
+    // Floating G-block popup overlay (positioned over the webpage, zero black bar!)
+    let gblock_popup_proxy = proxy.clone();
+    let gblock_popup = tabs::with_system_theme(WebViewBuilder::new(), incognito)
+        .with_html(include_str!("../ui/dist/gblock.html"))
+        .with_bounds(gblock_popup_rect(initial_size.width, current_toolbar_height))
+        .with_ipc_handler(move |req| {
+            let _ = gblock_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+        })
+        .build_as_child(&window)?;
+    let _ = gblock_popup.set_visible(false);
+    let mut gblock_popup_open = false;
+
+    // Floating Downloads popup overlay (all active downloads + last 3 completed)
+    let dl_popup_proxy = proxy.clone();
+    let downloads_popup = tabs::with_system_theme(WebViewBuilder::new(), incognito)
+        .with_html(include_str!("../ui/dist/downloads.html"))
+        .with_bounds(downloads_popup_rect(
+            initial_size.width,
+            current_toolbar_height,
+        ))
+        .with_ipc_handler(move |req| {
+            let _ = dl_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+        })
+        .build_as_child(&window)?;
+    let _ = downloads_popup.set_visible(false);
+    let mut downloads_popup_open = false;
+
+    let mut download_manager = DownloadManager::new();
+    let download_ops = DownloadOps::default();
+    let last_download_dir = Arc::new(Mutex::new(downloads_dir()));
+    let sync_downloads = |toolbar: &WebView, popup: &WebView, dm: &DownloadManager| {
+        if let Ok(encoded) = serde_json::to_string(&dm.to_json()) {
+            let _ = popup.evaluate_script(&format!("window.__gbrowseSetDownloads({encoded});"));
+        }
+        let active_n = dm.active_count();
+        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetActiveDownloads({active_n});"));
+    };
+
     // Native Windows SMTC controller owned by g-browse.exe (shows "G-browse" in Now Playing)
-    let media = MediaController::new(&window, proxy.clone());
+    let mut media = MediaController::new(&window, proxy.clone());
     let mut audio_stack: Vec<u64> = Vec::new();
     let mut last_audio_tab_id: Option<u64> = None;
 
@@ -182,61 +320,163 @@ fn main() -> wry::Result<()> {
     let _ = std::fs::create_dir_all(&data_dir);
     let mut web_context = WebContext::new(Some(data_dir));
 
-    // Prepare custom G-Browse home page (Google Search)
-    let home_url = home_page_url();
+    // Prepare custom G-Browse home & settings pages
+    let base_home_url = home_page_url();
+    let home_url = if incognito {
+        format!("{base_home_url}?incognito=1")
+    } else {
+        base_home_url
+    };
+    let settings_url = settings_page_url();
 
     // Initialize G-block (3-layer ad & tracker blocker)
     let gblock = GBlockEngine::load();
 
-    // Load session, history & bookmarks
+    // Load session, history & bookmarks (debounced saves for smooth browsing; skipped in Incognito)
     let mut storage = Storage::load();
-    let session = storage.load_session();
+    let mut session_dirty = false;
+    let mut last_session_save = Instant::now();
 
-    // Restore tabs lazily: only the active tab builds a webview immediately.
+    // Restore tabs lazily in normal mode; start fresh in Incognito.
     let mut manager = TabManager::new();
-    for saved in session.tabs {
-        let resolved_url = if is_home_url(&saved.url, &home_url) {
-            home_url.clone()
-        } else {
-            saved.url
-        };
-        manager.add_lazy_tab(resolved_url, saved.title);
-    }
+    let initial_active = if incognito {
+        manager.add_lazy_tab(home_url.clone(), "G-browse Incognito".to_string());
+        0
+    } else {
+        let session = storage.load_session();
+        for saved in session.tabs {
+            let resolved_url = if is_home_url(&saved.url, &home_url) {
+                home_url.clone()
+            } else if is_settings_url(&saved.url, &settings_url) {
+                settings_url.clone()
+            } else {
+                saved.url
+            };
+            manager.add_lazy_tab(resolved_url, saved.title);
+        }
+        session.active_index
+    };
     let bounds = content_rect(
         initial_size.width,
         initial_size.height,
         current_toolbar_height,
     );
     manager.activate(
-        session.active_index,
+        initial_active,
         &window,
         &mut web_context,
         &proxy,
         &gblock,
+        &last_download_dir,
+        &download_ops,
+        incognito,
         bounds,
     )?;
-    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+    if incognito {
+        let _ = toolbar.evaluate_script("window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);");
+        let _ = gblock_popup.evaluate_script("window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);");
+        let _ = downloads_popup.evaluate_script("window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);");
+    }
+    sync_toolbar(
+        &toolbar,
+        &gblock_popup,
+        &manager,
+        &storage,
+        &gblock,
+        &home_url,
+        &settings_url,
+    );
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         let window_logical = || window.inner_size().to_logical::<f64>(window.scale_factor());
-        let apply_layout = |toolbar: &WebView, manager: &TabManager, tb_height: f64| {
+        let apply_layout = |toolbar: &WebView,
+                            manager: &TabManager,
+                            tb_height: f64,
+                            gb_open: bool,
+                            dl_open: bool| {
             let sz = window_logical();
             let _ = toolbar.set_bounds(toolbar_rect(sz.width, tb_height));
             manager.resize_active(sz.width, sz.height, tb_height);
             tabs::bring_to_front(toolbar);
+            if gb_open {
+                let _ = gblock_popup.set_bounds(gblock_popup_rect(sz.width, tb_height));
+                tabs::bring_to_front(&gblock_popup);
+            }
+            if dl_open {
+                let _ = downloads_popup.set_bounds(downloads_popup_rect(sz.width, tb_height));
+                tabs::bring_to_front(&downloads_popup);
+            }
         };
 
-        let mut handle_action = |action: &str| match action {
+        let close_popups = |gblock_open: &mut bool, dl_open: &mut bool| {
+            if *gblock_open {
+                *gblock_open = false;
+                let _ = gblock_popup.set_visible(false);
+            }
+            if *dl_open {
+                *dl_open = false;
+                let _ = downloads_popup.set_visible(false);
+            }
+        };
+
+        let mut handle_action = |action: &str| {
+            if let Some(digit) = action.strip_prefix("switch_tab:") {
+                if let Ok(num) = digit.parse::<usize>()
+                    && !manager.tabs.is_empty()
+                {
+                    let target = if num == 9 {
+                        manager.tabs.len() - 1
+                    } else {
+                        (num.saturating_sub(1)).min(manager.tabs.len() - 1)
+                    };
+                    close_popups(&mut gblock_popup_open, &mut downloads_popup_open);
+                    let sz = window_logical();
+                    let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                    let _ = manager.activate(
+                        target,
+                        &window,
+                        &mut web_context,
+                        &proxy,
+                        &gblock,
+                        &last_download_dir,
+                        &download_ops,
+                        incognito,
+                        rect,
+                    );
+                    session_dirty = true;
+                    sync_toolbar(
+                        &toolbar,
+                        &gblock_popup,
+                        &manager,
+                        &storage,
+                        &gblock,
+                        &home_url,
+                        &settings_url,
+                    );
+                }
+                return;
+            }
+            match action {
             "new_tab" => {
                 let idx = manager.tabs.len();
                 manager.add_lazy_tab(home_url.clone(), "New Tab".to_string());
                 let sz = window_logical();
                 let rect = content_rect(sz.width, sz.height, current_toolbar_height);
-                let _ = manager.activate(idx, &window, &mut web_context, &proxy, &gblock, rect);
+                let _ = manager.activate(
+                    idx,
+                    &window,
+                    &mut web_context,
+                    &proxy,
+                    &gblock,
+                    &last_download_dir,
+                    &download_ops,
+                    incognito,
+                    rect,
+                );
                 storage.save_session(&manager.saved_tabs(), manager.active_index);
-                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                 let _ = toolbar.evaluate_script("window.__gbrowseFocusUrl();");
             }
             "close_active_tab" | "close_tab" => {
@@ -255,10 +495,13 @@ fn main() -> wry::Result<()> {
                     &mut web_context,
                     &proxy,
                     &gblock,
+                    &last_download_dir,
+                    &download_ops,
+                    incognito,
                     rect,
                 );
                 storage.save_session(&manager.saved_tabs(), manager.active_index);
-                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
             }
             "reopen_tab" => {
                 if let Some(saved) = manager.closed_tabs.pop() {
@@ -266,9 +509,19 @@ fn main() -> wry::Result<()> {
                     manager.add_lazy_tab(saved.url, saved.title);
                     let sz = window_logical();
                     let rect = content_rect(sz.width, sz.height, current_toolbar_height);
-                    let _ = manager.activate(idx, &window, &mut web_context, &proxy, &gblock, rect);
+                    let _ = manager.activate(
+                    idx,
+                    &window,
+                    &mut web_context,
+                    &proxy,
+                    &gblock,
+                    &last_download_dir,
+                    &download_ops,
+                    incognito,
+                    rect,
+                );
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
-                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                    sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                 }
             }
             "next_tab" => {
@@ -276,10 +529,19 @@ fn main() -> wry::Result<()> {
                     let next = (manager.active_index + 1) % manager.tabs.len();
                     let sz = window_logical();
                     let rect = content_rect(sz.width, sz.height, current_toolbar_height);
-                    let _ =
-                        manager.activate(next, &window, &mut web_context, &proxy, &gblock, rect);
+                    let _ = manager.activate(
+                        next,
+                        &window,
+                        &mut web_context,
+                        &proxy,
+                        &gblock,
+                        &last_download_dir,
+                        &download_ops,
+                        incognito,
+                        rect,
+                    );
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
-                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                    sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                 }
             }
             "prev_tab" => {
@@ -287,10 +549,19 @@ fn main() -> wry::Result<()> {
                     let prev = (manager.active_index + manager.tabs.len() - 1) % manager.tabs.len();
                     let sz = window_logical();
                     let rect = content_rect(sz.width, sz.height, current_toolbar_height);
-                    let _ =
-                        manager.activate(prev, &window, &mut web_context, &proxy, &gblock, rect);
+                    let _ = manager.activate(
+                        prev,
+                        &window,
+                        &mut web_context,
+                        &proxy,
+                        &gblock,
+                        &last_download_dir,
+                        &download_ops,
+                        incognito,
+                        rect,
+                    );
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
-                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                    sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                 }
             }
             "back" => {
@@ -315,7 +586,7 @@ fn main() -> wry::Result<()> {
                 if let Some(tab) = manager.active_tab_mut() {
                     tab.is_loading = false;
                 }
-                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
             }
             "home" => {
                 if let Some(tab) = manager.active_tab_mut() {
@@ -329,7 +600,7 @@ fn main() -> wry::Result<()> {
                     }
                 }
                 storage.save_session(&manager.saved_tabs(), manager.active_index);
-                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
             }
             "focus_url" => {
                 let _ = toolbar.focus();
@@ -359,7 +630,7 @@ fn main() -> wry::Result<()> {
                         }
                     }
                 }
-                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
             }
             "open_filters" => {
                 let path = adblock::gblock_dir().join("filters.txt");
@@ -376,7 +647,98 @@ fn main() -> wry::Result<()> {
                     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
                 }
             }
+            "zoom_in" => {
+                if let Some(tab) = manager.active_tab_mut() {
+                    tab.zoom = (tab.zoom + 0.1).min(2.5);
+                    if let Some(wv) = &tab.webview {
+                        let _ = wv.zoom(tab.zoom);
+                    }
+                }
+            }
+            "zoom_out" => {
+                if let Some(tab) = manager.active_tab_mut() {
+                    tab.zoom = (tab.zoom - 0.1).max(0.5);
+                    if let Some(wv) = &tab.webview {
+                        let _ = wv.zoom(tab.zoom);
+                    }
+                }
+            }
+            "zoom_reset" => {
+                if let Some(tab) = manager.active_tab_mut() {
+                    tab.zoom = 1.0;
+                    if let Some(wv) = &tab.webview {
+                        let _ = wv.zoom(1.0);
+                    }
+                }
+            }
+            "open_incognito" => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--incognito").spawn();
+                }
+            }
+            "open_settings" => {
+                close_popups(&mut gblock_popup_open, &mut downloads_popup_open);
+                let idx = if let Some(existing) = manager
+                    .tabs
+                    .iter()
+                    .position(|t| is_settings_url(&t.url, &settings_url))
+                {
+                    existing
+                } else {
+                    let i = manager.tabs.len();
+                    manager.add_lazy_tab(settings_url.clone(), "Settings — G-browse".to_string());
+                    i
+                };
+                let sz = window_logical();
+                let rect = content_rect(sz.width, sz.height, current_toolbar_height);
+                let _ = manager.activate(
+                    idx,
+                    &window,
+                    &mut web_context,
+                    &proxy,
+                    &gblock,
+                    &last_download_dir,
+                    &download_ops,
+                    incognito,
+                    rect,
+                );
+                session_dirty = true;
+                sync_toolbar(
+                    &toolbar,
+                    &gblock_popup,
+                    &manager,
+                    &storage,
+                    &gblock,
+                    &home_url,
+                    &settings_url,
+                );
+                push_settings_data(&manager, &storage, &gblock, &settings_url);
+            }
+            "open_downloads_folder" => {
+                let dir = last_download_dir
+                    .lock()
+                    .map(|p| p.clone())
+                    .unwrap_or_else(|_| downloads_dir());
+                let _ = std::fs::create_dir_all(&dir);
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                }
+            }
+            "clear_history" => {
+                storage.clear_history();
+                push_settings_data(&manager, &storage, &gblock, &settings_url);
+            }
+            "check_updates" => {
+                updater::check_for_updates_async(proxy.clone());
+            }
+            "install_update" => {
+                if let Some(info) = pending_update.clone() {
+                    updater::install_update_async(info, proxy.clone());
+                }
+            }
             _ => {}
+        }
         };
 
         match event {
@@ -395,6 +757,16 @@ fn main() -> wry::Result<()> {
                 let logical = new_size.to_logical::<f64>(window.scale_factor());
                 let _ = toolbar.set_bounds(toolbar_rect(logical.width, current_toolbar_height));
                 manager.resize_active(logical.width, logical.height, current_toolbar_height);
+                if gblock_popup_open {
+                    let _ = gblock_popup
+                        .set_bounds(gblock_popup_rect(logical.width, current_toolbar_height));
+                    tabs::bring_to_front(&gblock_popup);
+                }
+                if downloads_popup_open {
+                    let _ = downloads_popup
+                        .set_bounds(downloads_popup_rect(logical.width, current_toolbar_height));
+                    tabs::bring_to_front(&downloads_popup);
+                }
             }
 
             Event::UserEvent(UserEvent::Shortcut(cmd)) => {
@@ -406,9 +778,19 @@ fn main() -> wry::Result<()> {
                 manager.add_lazy_tab(url, "New Tab".to_string());
                 let sz = window_logical();
                 let rect = content_rect(sz.width, sz.height, current_toolbar_height);
-                let _ = manager.activate(idx, &window, &mut web_context, &proxy, &gblock, rect);
+                let _ = manager.activate(
+                    idx,
+                    &window,
+                    &mut web_context,
+                    &proxy,
+                    &gblock,
+                    &last_download_dir,
+                    &download_ops,
+                    incognito,
+                    rect,
+                );
                 storage.save_session(&manager.saved_tabs(), manager.active_index);
-                sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
             }
 
             Event::UserEvent(UserEvent::ToolbarIpc(body)) => {
@@ -418,7 +800,7 @@ fn main() -> wry::Result<()> {
                 match value.get("type").and_then(Value::as_str) {
                     Some("navigate") => {
                         if let Some(raw) = value.get("url").and_then(Value::as_str) {
-                            let target = normalize_url(raw, &home_url);
+                            let target = normalize_url(raw, &home_url, &settings_url);
                             if let Some(tab) = manager.active_tab_mut() {
                                 tab.url = target.clone();
                                 tab.blocked_count = 0;
@@ -430,7 +812,7 @@ fn main() -> wry::Result<()> {
                                 }
                             }
                             storage.save_session(&manager.saved_tabs(), manager.active_index);
-                            sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                            sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                         }
                     }
                     Some("select_tab") => {
@@ -445,10 +827,13 @@ fn main() -> wry::Result<()> {
                                 &mut web_context,
                                 &proxy,
                                 &gblock,
+                                &last_download_dir,
+                                &download_ops,
+                                incognito,
                                 rect,
                             );
                             storage.save_session(&manager.saved_tabs(), manager.active_index);
-                            sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                            sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                         }
                     }
                     Some("close_tab") => {
@@ -469,10 +854,13 @@ fn main() -> wry::Result<()> {
                                 &mut web_context,
                                 &proxy,
                                 &gblock,
+                                &last_download_dir,
+                                &download_ops,
+                                incognito,
                                 rect,
                             );
                             storage.save_session(&manager.saved_tabs(), manager.active_index);
-                            sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                            sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                         }
                     }
                     Some("suggest") => {
@@ -510,10 +898,127 @@ fn main() -> wry::Result<()> {
                             }
                         }
                     }
+                    Some("gblock_popup_toggle") => {
+                        gblock_popup_open = !gblock_popup_open;
+                        if gblock_popup_open {
+                            downloads_popup_open = false;
+                            let _ = downloads_popup.set_visible(false);
+                            let sz = window_logical();
+                            let _ = gblock_popup
+                                .set_bounds(gblock_popup_rect(sz.width, current_toolbar_height));
+                            let _ = gblock_popup.set_visible(true);
+                            tabs::bring_to_front(&gblock_popup);
+                            let _ = gblock_popup.focus();
+                        } else {
+                            let _ = gblock_popup.set_visible(false);
+                        }
+                    }
+                    Some("gblock_popup_close") => {
+                        gblock_popup_open = false;
+                        let _ = gblock_popup.set_visible(false);
+                    }
+                    Some("downloads_popup_toggle") => {
+                        downloads_popup_open = !downloads_popup_open;
+                        if downloads_popup_open {
+                            gblock_popup_open = false;
+                            let _ = gblock_popup.set_visible(false);
+                            sync_downloads(&toolbar, &downloads_popup, &download_manager);
+                            let sz = window_logical();
+                            let _ = downloads_popup.set_bounds(downloads_popup_rect(
+                                sz.width,
+                                current_toolbar_height,
+                            ));
+                            let _ = downloads_popup.set_visible(true);
+                            tabs::bring_to_front(&downloads_popup);
+                            let _ = downloads_popup.focus();
+                        } else {
+                            let _ = downloads_popup.set_visible(false);
+                        }
+                    }
+                    Some("downloads_popup_close") => {
+                        downloads_popup_open = false;
+                        let _ = downloads_popup.set_visible(false);
+                    }
+                    Some("reveal_download") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_u64)
+                            && let Some(path) = download_manager.find_completed_path(id)
+                        {
+                            reveal_in_explorer(path);
+                        }
+                    }
+                    Some("cancel_download") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                            download_ops.cancel(id);
+                            download_manager.finish(id, "cancelled");
+                            sync_downloads(&toolbar, &downloads_popup, &download_manager);
+                        }
+                    }
+                    Some("toggle_mute") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_u64)
+                            && let Some(idx) = manager.find_index_by_id(id)
+                            && let Some(tab) = manager.tabs.get_mut(idx)
+                        {
+                            tab.is_muted = !tab.is_muted;
+                            if let Some(wv) = &tab.webview {
+                                tabs::set_webview_muted(wv, tab.is_muted);
+                            }
+                            sync_toolbar(
+                                &toolbar,
+                                &gblock_popup,
+                                &manager,
+                                &storage,
+                                &gblock,
+                                &home_url,
+                                &settings_url,
+                            );
+                        }
+                    }
+                    Some("reorder_tab") => {
+                        if let (Some(from_id), Some(to_id)) = (
+                            value.get("from_id").and_then(Value::as_u64),
+                            value.get("to_id").and_then(Value::as_u64),
+                        ) && manager.reorder(from_id, to_id)
+                        {
+                            session_dirty = true;
+                            sync_toolbar(
+                                &toolbar,
+                                &gblock_popup,
+                                &manager,
+                                &storage,
+                                &gblock,
+                                &home_url,
+                                &settings_url,
+                            );
+                        }
+                    }
+                    Some("remove_bookmark") => {
+                        if let Some(url) = value.get("url").and_then(Value::as_str) {
+                            storage.remove_bookmark(url);
+                            push_settings_data(&manager, &storage, &gblock, &settings_url);
+                            sync_toolbar(
+                                &toolbar,
+                                &gblock_popup,
+                                &manager,
+                                &storage,
+                                &gblock,
+                                &home_url,
+                                &settings_url,
+                            );
+                        }
+                    }
+                    Some("request_settings_data") => {
+                        push_settings_data(&manager, &storage, &gblock, &settings_url);
+                    }
                     Some("toolbar_height") => {
                         if let Some(h) = value.get("height").and_then(Value::as_f64) {
                             current_toolbar_height = h.clamp(BASE_TOOLBAR_HEIGHT, 420.0);
-                            apply_layout(&toolbar, &manager, current_toolbar_height);
+                            apply_layout(
+                                &toolbar,
+                                &manager,
+                                current_toolbar_height,
+                                gblock_popup_open,
+                                downloads_popup_open,
+                            );
                         }
                     }
                     Some("win_minimize") => {
@@ -547,10 +1052,12 @@ fn main() -> wry::Result<()> {
                     } else {
                         String::new()
                     };
-                    storage.record_visit(&url, &title);
-                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    if !incognito {
+                        storage.record_visit(&url, &title);
+                        storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    }
                     if is_active {
-                        sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                        sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                     }
                 }
             }
@@ -568,7 +1075,7 @@ fn main() -> wry::Result<()> {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                     if is_playing {
                         if audio_stack.last().copied() == Some(tab_id)
-                            && let Some(mc) = &media
+                            && let Some(mc) = &mut media
                             && let Some(tab) = manager.tabs.get(idx)
                         {
                             let m_title = if tab.media_title.is_empty() {
@@ -587,7 +1094,7 @@ fn main() -> wry::Result<()> {
                         } else {
                             window.set_title(&format!("{title} — G-browse"));
                         }
-                        sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                        sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                     }
                 }
             }
@@ -606,8 +1113,16 @@ fn main() -> wry::Result<()> {
                                 *u = url.clone();
                             }
                         }
+                        if let Some(wv) = &tab.webview {
+                            let (back, fwd) = tabs::query_nav_state(wv);
+                            tab.can_go_back = back;
+                            tab.can_go_forward = fwd;
+                        }
                     }
-                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                    sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                    if !is_loading && is_settings_url(&url, &settings_url) {
+                        push_settings_data(&manager, &storage, &gblock, &settings_url);
+                    }
                 }
             }
 
@@ -632,7 +1147,7 @@ fn main() -> wry::Result<()> {
                     // Prune any closed tabs from the stack.
                     audio_stack.retain(|&id| manager.find_index_by_id(id).is_some());
 
-                    if let Some(mc) = &media {
+                    if let Some(mc) = &mut media {
                         let active_playing_id = audio_stack.iter().rev().copied().find(|&id| {
                             manager
                                 .find_index_by_id(id)
@@ -662,7 +1177,7 @@ fn main() -> wry::Result<()> {
                             mc.update(false, fallback_title, "G-browse", None);
                         }
                     }
-                    sync_toolbar(&toolbar, &manager, &storage, &gblock, &home_url);
+                    sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
                 }
             }
 
@@ -683,11 +1198,17 @@ fn main() -> wry::Result<()> {
                     };
                     if is_playing
                         && audio_stack.last().copied() == Some(tab_id)
-                        && let Some(mc) = &media
+                        && let Some(mc) = &mut media
                     {
                         let art = (!artwork.is_empty()).then_some(artwork.as_str());
                         mc.update(true, &title, &artist, art);
                     }
+                }
+            }
+
+            Event::UserEvent(UserEvent::ArtworkFetched { url, path }) => {
+                if let Some(mc) = &mut media {
+                    mc.set_artwork_path(url, path);
                 }
             }
 
@@ -735,6 +1256,46 @@ fn main() -> wry::Result<()> {
                 }
             }
 
+            Event::UserEvent(UserEvent::UpdateCheckResult(status)) => {
+                let payload = match status {
+                    UpdateStatus::UpToDate => {
+                        pending_update = None;
+                        json!({ "status": "up_to_date" })
+                    }
+                    UpdateStatus::Available(info) => {
+                        let tag = info.tag_name.clone();
+                        pending_update = Some(info);
+                        json!({ "status": "available", "tag": tag })
+                    }
+                    UpdateStatus::Error(err) => {
+                        json!({ "status": "error", "message": err })
+                    }
+                };
+                if let Ok(encoded) = serde_json::to_string(&payload) {
+                    let script = format!(
+                        "window.__gbrowseSetUpdateState && window.__gbrowseSetUpdateState({encoded});"
+                    );
+                    for tab in &manager.tabs {
+                        if is_settings_url(&tab.url, &settings_url)
+                            && let Some(wv) = &tab.webview
+                        {
+                            let _ = wv.evaluate_script(&script);
+                        }
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::UpdateInstalled) => {
+                if !incognito {
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+
+            Event::UserEvent(UserEvent::ClosePopups) => {
+                close_popups(&mut gblock_popup_open, &mut downloads_popup_open);
+            }
+
             Event::UserEvent(UserEvent::AdBlocked { tab_id }) => {
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     let (count, enabled, host) = if let Some(tab) = manager.tabs.get_mut(idx) {
@@ -750,19 +1311,50 @@ fn main() -> wry::Result<()> {
                         let host_json =
                             serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".to_string());
                         let rules_count = gblock.rules_count();
-                        let _ = toolbar.evaluate_script(&format!(
+                        let script = format!(
                             "window.__gblockUpdate({flag}, {count}, {host_json}, {rules_count});"
-                        ));
+                        );
+                        let _ = toolbar.evaluate_script(&script);
+                        let _ = gblock_popup.evaluate_script(&script);
                     }
                 }
             }
 
-            Event::UserEvent(UserEvent::DownloadStatus { text, done }) => {
-                if let Ok(encoded) = serde_json::to_string(&text) {
-                    let done_flag = if done { "true" } else { "false" };
-                    let _ = toolbar.evaluate_script(&format!(
-                        "window.__gbrowseDownloadStatus({encoded}, {done_flag});"
-                    ));
+            Event::UserEvent(UserEvent::DownloadStarted {
+                id,
+                path,
+                total_bytes,
+            }) => {
+                download_manager.add_active(id, path, total_bytes);
+                sync_downloads(&toolbar, &downloads_popup, &download_manager);
+                // Auto-open the Downloads popup when a new download starts.
+                gblock_popup_open = false;
+                let _ = gblock_popup.set_visible(false);
+                downloads_popup_open = true;
+                let sz = window_logical();
+                let _ = downloads_popup
+                    .set_bounds(downloads_popup_rect(sz.width, current_toolbar_height));
+                let _ = downloads_popup.set_visible(true);
+                tabs::bring_to_front(&downloads_popup);
+            }
+
+            Event::UserEvent(UserEvent::DownloadProgress {
+                id,
+                received_bytes,
+                total_bytes,
+            }) => {
+                download_manager.update_progress(id, received_bytes, total_bytes);
+                sync_downloads(&toolbar, &downloads_popup, &download_manager);
+            }
+
+            Event::UserEvent(UserEvent::DownloadFinished { id, state }) => {
+                download_ops.remove(id);
+                download_manager.finish(id, state);
+                sync_downloads(&toolbar, &downloads_popup, &download_manager);
+                if !incognito && session_dirty && last_session_save.elapsed() >= Duration::from_secs(2) {
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                    session_dirty = false;
+                    last_session_save = Instant::now();
                 }
             }
 

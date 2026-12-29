@@ -1,3 +1,5 @@
+import { ChevronDown, ChevronUp, X } from "lucide-solid";
+
 interface FindBarProps {
   query: string;
   setInputRef: (el: HTMLInputElement) => void;
@@ -33,7 +35,7 @@ export function FindBar(props: FindBarProps) {
         title="Previous match"
         onClick={() => props.onFind(true)}
       >
-        &#8593;
+        <ChevronUp size={15} stroke-width={2} />
       </button>
       <button
         type="button"
@@ -41,10 +43,10 @@ export function FindBar(props: FindBarProps) {
         title="Next match"
         onClick={() => props.onFind(false)}
       >
-        &#8595;
+        <ChevronDown size={15} stroke-width={2} />
       </button>
       <button type="button" class="icon-btn" title="Close (Esc)" onClick={props.onClose}>
-        &#10005;
+        <X size={15} stroke-width={2} />
       </button>
     </div>
   );

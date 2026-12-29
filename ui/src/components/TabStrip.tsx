@@ -1,12 +1,16 @@
-import { For, Show } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
+import { Minus, Plus, Square, VenetianMask, Volume2, VolumeX, X } from "lucide-solid";
 import type { TabItem } from "../ipc";
 import { Logo } from "./Logo";
 
 interface TabStripProps {
   tabs: TabItem[];
   activeId: number;
+  incognito?: boolean;
   onSelect: (id: number) => void;
   onClose: (id: number) => void;
+  onToggleMute: (id: number) => void;
+  onReorder: (fromId: number, toId: number) => void;
   onNewTab: () => void;
   onMinimize: () => void;
   onMaximize: () => void;
@@ -15,6 +19,9 @@ interface TabStripProps {
 }
 
 export function TabStrip(props: TabStripProps) {
+  const [draggedId, setDraggedId] = createSignal<number | null>(null);
+  const [dragOverId, setDragOverId] = createSignal<number | null>(null);
+
   const handleStripMouseDown = (e: MouseEvent) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
@@ -34,31 +41,94 @@ export function TabStrip(props: TabStripProps) {
       onMouseDown={handleStripMouseDown}
       onDblClick={handleStripDblClick}
     >
-      <div class="brand" title="G-browse">
-        <Logo />
+      <div class="brand" title={props.incognito ? "G-browse Incognito" : "G-browse"}>
+        <Show when={props.incognito} fallback={<Logo />}>
+          <span class="brand-incognito">
+            <VenetianMask size={15} stroke-width={2} />
+          </span>
+        </Show>
       </div>
 
       <div class="tabs">
         <For each={props.tabs}>
           {(tab) => (
             <div
+              draggable={true}
               classList={{
                 tab: true,
                 active: tab.id === props.activeId,
                 lazy: tab.lazy,
+                "drag-over": dragOverId() === tab.id && draggedId() !== tab.id,
               }}
               onClick={() => props.onSelect(tab.id)}
+              onAuxClick={(e) => {
+                // Middle-click closes the tab.
+                if (e.button === 1) {
+                  e.preventDefault();
+                  props.onClose(tab.id);
+                }
+              }}
+              onDragStart={(e) => {
+                setDraggedId(tab.id);
+                e.dataTransfer?.setData("text/plain", String(tab.id));
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (draggedId() !== null && draggedId() !== tab.id) {
+                  setDragOverId(tab.id);
+                }
+              }}
+              onDragLeave={() => {
+                if (dragOverId() === tab.id) setDragOverId(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const from = draggedId();
+                setDraggedId(null);
+                setDragOverId(null);
+                if (from !== null && from !== tab.id) {
+                  props.onReorder(from, tab.id);
+                }
+              }}
+              onDragEnd={() => {
+                setDraggedId(null);
+                setDragOverId(null);
+              }}
             >
-              <Show when={tab.is_loading}>
-                <span class="tab-dot" />
+              <Show
+                when={!tab.is_loading}
+                fallback={<span class="tab-dot" />}
+              >
+                <Show when={tab.favicon}>
+                  <img
+                    class="tab-favicon"
+                    src={tab.favicon!}
+                    alt=""
+                    onError={(e) => {
+                      e.currentTarget.style.display = "none";
+                    }}
+                  />
+                </Show>
               </Show>
               <span class="tab-title" title={tab.url}>
                 {tab.title || "New Tab"}
               </span>
-              <Show when={tab.is_playing_audio}>
-                <span class="tab-audio" title="Playing audio">
-                  🔊
-                </span>
+              <Show when={tab.is_playing_audio || tab.is_muted}>
+                <button
+                  type="button"
+                  classList={{ "tab-audio-btn": true, muted: tab.is_muted }}
+                  title={tab.is_muted ? "Unmute tab" : "Mute tab"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    props.onToggleMute(tab.id);
+                  }}
+                >
+                  {tab.is_muted ? (
+                    <VolumeX size={13} stroke-width={2} />
+                  ) : (
+                    <Volume2 size={13} stroke-width={2} />
+                  )}
+                </button>
               </Show>
               <button
                 type="button"
@@ -69,7 +139,7 @@ export function TabStrip(props: TabStripProps) {
                   props.onClose(tab.id);
                 }}
               >
-                &#10005;
+                <X size={13} stroke-width={2} />
               </button>
             </div>
           )}
@@ -81,7 +151,7 @@ export function TabStrip(props: TabStripProps) {
           title="New Tab (Ctrl+T)"
           onClick={props.onNewTab}
         >
-          +
+          <Plus size={16} stroke-width={2} />
         </button>
       </div>
 
@@ -92,9 +162,7 @@ export function TabStrip(props: TabStripProps) {
           title="Minimize"
           onClick={props.onMinimize}
         >
-          <svg viewBox="0 0 12 12" aria-hidden="true">
-            <line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.2" />
-          </svg>
+          <Minus size={13} stroke-width={1.75} />
         </button>
         <button
           type="button"
@@ -102,17 +170,7 @@ export function TabStrip(props: TabStripProps) {
           title="Maximize / Restore"
           onClick={props.onMaximize}
         >
-          <svg viewBox="0 0 12 12" aria-hidden="true">
-            <rect
-              x="2.2"
-              y="2.2"
-              width="7.6"
-              height="7.6"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.2"
-            />
-          </svg>
+          <Square size={10} stroke-width={1.75} />
         </button>
         <button
           type="button"
@@ -120,10 +178,7 @@ export function TabStrip(props: TabStripProps) {
           title="Close"
           onClick={props.onCloseWindow}
         >
-          <svg viewBox="0 0 12 12" aria-hidden="true">
-            <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" stroke="currentColor" stroke-width="1.2" />
-            <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" stroke="currentColor" stroke-width="1.2" />
-          </svg>
+          <X size={13} stroke-width={1.75} />
         </button>
       </div>
     </div>
