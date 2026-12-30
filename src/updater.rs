@@ -121,9 +121,22 @@ pub fn cleanup_old_binary() {
 }
 
 fn curl_get(url: &str, timeout_secs: &str) -> Result<(u16, Vec<u8>), String> {
-    let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    let curl_bin = if cfg!(windows) {
+        let sys_curl = r"C:\Windows\System32\curl.exe";
+        if Path::new(sys_curl).is_file() {
+            sys_curl
+        } else {
+            "curl.exe"
+        }
+    } else {
+        "curl"
+    };
+    let mut cmd = std::process::Command::new(curl_bin);
+    cmd.stdin(std::process::Stdio::null());
     cmd.args([
         "-sL",
+        "--connect-timeout",
+        "5",
         "--max-time",
         timeout_secs,
         "-H",
@@ -143,7 +156,12 @@ fn curl_get(url: &str, timeout_secs: &str) -> Result<(u16, Vec<u8>), String> {
 
     let out = cmd.output().map_err(|e| format!("curl failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!("network error ({})", out.status));
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return if err.is_empty() {
+            Err(format!("network error ({})", out.status))
+        } else {
+            Err(err)
+        };
     }
 
     let raw = out.stdout;
@@ -236,7 +254,7 @@ fn parse_release_json(raw: &[u8]) -> Result<Option<ReleaseInfo>, String> {
 pub fn check_for_updates_async(proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
         let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
-        let status = match curl_get(&url, "10") {
+        let status = match curl_get(&url, "8") {
             // 404 simply means no GitHub Release has been published yet.
             Ok((404, _)) => UpdateStatus::UpToDate,
             Ok((code, bytes)) if (200..300).contains(&code) => match parse_release_json(&bytes) {

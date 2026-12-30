@@ -444,6 +444,41 @@ pub fn query_nav_state(_wv: &WebView) -> (bool, bool) {
     (true, true)
 }
 
+/// Clips a child WebView window to a rounded rectangle so floating cards have no square corners.
+#[cfg(target_os = "windows")]
+pub fn set_webview_rounded_region(wv: &WebView, width_px: i32, height_px: i32, radius_px: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use wry::WebViewExtWindows;
+
+    unsafe {
+        let mut parent = HWND::default();
+        let _ = wv.controller().ParentWindow(&mut parent);
+        // Find the WebView2 widget child or clip the controller host HWND via bounds.
+        let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, radius_px * 2, radius_px * 2);
+        if !rgn.is_invalid() {
+            use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow, GetWindowRect};
+            let mut child = GetWindow(parent, GW_CHILD).ok();
+            while let Some(hwnd) = child {
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let cw = rect.right - rect.left;
+                    let ch = rect.bottom - rect.top;
+                    if (cw - width_px).abs() <= 2 && (ch - height_px).abs() <= 2 {
+                        let _ = SetWindowRgn(hwnd, Some(rgn), true);
+                        return;
+                    }
+                }
+                child = GetWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::GW_HWNDNEXT).ok();
+            }
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(rgn.into());
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_webview_rounded_region(_wv: &WebView, _width_px: i32, _height_px: i32, _radius_px: i32) {}
+
 #[cfg(target_os = "windows")]
 pub fn bring_to_front(wv: &WebView) {
     use windows::Win32::UI::WindowsAndMessaging::{

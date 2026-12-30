@@ -23,6 +23,8 @@ function IslandPopupApp() {
   const onBlur = () => postIpc({ type: "island_popup_close" });
 
   onMount(() => {
+    document.documentElement.style.background = "transparent";
+    document.body.style.background = "transparent";
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("blur", onBlur);
     window.__gbrowseSetNowPlaying = (payload) => {
@@ -39,7 +41,7 @@ function IslandPopupApp() {
   });
 
   return (
-    <div class="h-full w-full bg-bg-base p-0.5">
+    <div class="h-full w-full bg-transparent">
       <DynamicIslandMenu
         data={data()}
         bands={bands()}

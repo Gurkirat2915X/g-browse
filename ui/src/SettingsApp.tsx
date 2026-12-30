@@ -17,6 +17,24 @@ import { postIpc, type SettingsData, type UpdateState } from "./ipc";
 
 type Section = "settings" | "history" | "bookmarks";
 const PAGE_SIZE = 20;
+const RELEASE_API = "https://api.github.com/repos/Gurkirat2915X/g-browse/releases/latest";
+
+function parseSemVer(raw: string): [number, number, number] | null {
+  const clean = raw.trim().replace(/^[vV]/, "").split("-")[0].split("+")[0];
+  const parts = clean.split(".").map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  return [parts[0], parts[1], parts[2]];
+}
+
+function isNewerVersion(remote: string, local: string): boolean {
+  const r = parseSemVer(remote);
+  const l = parseSemVer(local);
+  if (!r || !l) return false;
+  for (let i = 0; i < 3; i++) {
+    if (r[i] !== l[i]) return r[i] > l[i];
+  }
+  return false;
+}
 
 const btnClass =
   "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-input bg-bg-input px-3 text-xs font-semibold text-text transition-colors hover:enabled:bg-bg-hover disabled:cursor-default disabled:opacity-45";
@@ -49,7 +67,58 @@ export function SettingsApp() {
     downloads_dir: "",
   });
   const [update, setUpdate] = createSignal<UpdateState>({ status: "idle" });
+  let updateDownloadUrl = "";
   let updateTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const checkForUpdates = async () => {
+    clearTimeout(updateTimer);
+    setUpdate({ status: "checking" });
+    const controller = new AbortController();
+    updateTimer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(RELEASE_API, {
+        headers: { Accept: "application/vnd.github+json" },
+        signal: controller.signal,
+      });
+      if (res.status === 404) {
+        setUpdate({ status: "up_to_date" });
+        return;
+      }
+      if (!res.ok) {
+        setUpdate({ status: "error", message: `GitHub API returned HTTP ${res.status}` });
+        return;
+      }
+      const json = await res.json();
+      const tag = String(json?.tag_name || "");
+      const local = data().version || "0.1.0";
+      if (!tag || !isNewerVersion(tag, local)) {
+        setUpdate({ status: "up_to_date" });
+        return;
+      }
+      const assets: Array<{ name?: string; browser_download_url?: string }> = Array.isArray(
+        json?.assets
+      )
+        ? json.assets
+        : [];
+      const installer = assets.find((a) =>
+        (a.name || "").toLowerCase().endsWith("-setup-x64.exe")
+      );
+      const exe = assets.find((a) => (a.name || "").toLowerCase() === "g-browse.exe");
+      updateDownloadUrl =
+        installer?.browser_download_url ||
+        exe?.browser_download_url ||
+        String(json?.html_url || "");
+      setUpdate({ status: "available", tag });
+    } catch (err) {
+      const aborted = err instanceof DOMException && err.name === "AbortError";
+      setUpdate({
+        status: "error",
+        message: aborted ? "Update check timed out" : "Could not reach GitHub",
+      });
+    } finally {
+      clearTimeout(updateTimer);
+    }
+  };
 
   const [historyQuery, setHistoryQuery] = createSignal("");
   const [newestFirst, setNewestFirst] = createSignal(true);
@@ -180,16 +249,7 @@ export function SettingsApp() {
                     type="button"
                     class={btnClass}
                     disabled={update().status === "checking" || update().status === "installing"}
-                    onClick={() => {
-                      clearTimeout(updateTimer);
-                      setUpdate({ status: "checking" });
-                      postIpc({ type: "check_updates" });
-                      updateTimer = setTimeout(() => {
-                        if (update().status === "checking") {
-                          setUpdate({ status: "error", message: "Update check timed out" });
-                        }
-                      }, 12000);
-                    }}
+                    onClick={checkForUpdates}
                   >
                     <RefreshCw size={14} stroke-width={2} />
                     Check updates
@@ -200,8 +260,12 @@ export function SettingsApp() {
                   type="button"
                   class={btnClass}
                   onClick={() => {
-                    setUpdate({ status: "installing", tag: update().tag });
-                    postIpc({ type: "install_update" });
+                    if (updateDownloadUrl) {
+                      setUpdate({ status: "installing", tag: update().tag });
+                      window.location.href = updateDownloadUrl;
+                    } else {
+                      postIpc({ type: "install_update" });
+                    }
                   }}
                 >
                   <Download size={14} stroke-width={2} />

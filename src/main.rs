@@ -909,6 +909,13 @@ fn main() -> wry::Result<()> {
                     if island_popup_open {
                         let _ = island_popup
                             .set_bounds(island_popup_rect(logical.width, current_toolbar_height));
+                        let scale = window.scale_factor();
+                        tabs::set_webview_rounded_region(
+                            &island_popup,
+                            (ISLAND_POPUP_WIDTH * scale).round() as i32,
+                            (ISLAND_POPUP_HEIGHT * scale).round() as i32,
+                            (18.0 * scale).round() as i32,
+                        );
                         tabs::bring_to_front(&island_popup);
                     }
                 }
@@ -1145,6 +1152,13 @@ fn main() -> wry::Result<()> {
                                 let sz = window_logical();
                                 let _ = island_popup
                                     .set_bounds(island_popup_rect(sz.width, current_toolbar_height));
+                                let scale = window.scale_factor();
+                                tabs::set_webview_rounded_region(
+                                    &island_popup,
+                                    (ISLAND_POPUP_WIDTH * scale).round() as i32,
+                                    (ISLAND_POPUP_HEIGHT * scale).round() as i32,
+                                    (18.0 * scale).round() as i32,
+                                );
                                 let _ = island_popup.set_visible(true);
                                 tabs::bring_to_front(&island_popup);
                                 let _ = island_popup.focus();
@@ -1553,12 +1567,19 @@ fn main() -> wry::Result<()> {
                     let script = format!(
                         "window.__gbrowseSetUpdateState && window.__gbrowseSetUpdateState({encoded});"
                     );
+                    let mut sent = false;
                     for tab in &manager.tabs {
                         if is_settings_url(&tab.url, &settings_url)
                             && let Some(wv) = &tab.webview
                         {
                             let _ = wv.evaluate_script(&script);
+                            sent = true;
                         }
+                    }
+                    if !sent
+                        && let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref())
+                    {
+                        let _ = wv.evaluate_script(&script);
                     }
                 }
             }
