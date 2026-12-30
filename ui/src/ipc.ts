@@ -58,7 +58,7 @@ export interface SettingsData {
 }
 
 export interface UpdateState {
-  status: "idle" | "checking" | "up_to_date" | "available" | "installing" | "error";
+  status: "idle" | "checking" | "up_to_date" | "downloading" | "ready" | "error";
   tag?: string;
   message?: string;
 }
@@ -110,7 +110,7 @@ export type OutboundMessage =
   | { type: "remove_bookmark"; url: string }
   | { type: "request_settings_data" }
   | { type: "check_updates" }
-  | { type: "install_update" }
+  | { type: "restart_to_update" }
   | { type: "toggle_gblock_global" }
   | { type: "open_filters" }
   | { type: "suggest"; query: string }

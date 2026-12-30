@@ -1,5 +1,5 @@
 import { For, Show, createSignal } from "solid-js";
-import { Minus, Plus, Square, VenetianMask, Volume2, VolumeX, X } from "lucide-solid";
+import { Globe, Minus, Plus, Settings, Square, VenetianMask, Volume2, VolumeX, X } from "lucide-solid";
 import type { TabItem } from "../ipc";
 import { Logo } from "./Logo";
 
@@ -21,6 +21,12 @@ interface TabStripProps {
 export function TabStrip(props: TabStripProps) {
   const [draggedId, setDraggedId] = createSignal<number | null>(null);
   const [dragOverId, setDragOverId] = createSignal<number | null>(null);
+  const [brokenFavicons, setBrokenFavicons] = createSignal<Record<string, boolean>>({});
+
+  const isSettingsTab = (url: string) => {
+    const lower = url.replace(/%20/g, " ").replace(/\\/g, "/").toLowerCase();
+    return lower === "g-browse://settings" || lower.endsWith("/g-browse/settings.html");
+  };
 
   const handleStripMouseDown = (e: MouseEvent) => {
     if (e.button !== 0) return;
@@ -101,16 +107,29 @@ export function TabStrip(props: TabStripProps) {
                   setDragOverId(null);
                 }}
               >
-                <Show when={!tab.is_loading} fallback={<span class="anim-tab-dot h-[7px] w-[7px] shrink-0 rounded-full bg-sky-400" />}>
-                  <Show when={tab.favicon}>
-                    <img
-                      class="h-3.5 w-3.5 shrink-0 rounded-[3px] object-contain"
-                      src={tab.favicon!}
-                      alt=""
-                      onError={(e) => {
-                        e.currentTarget.style.display = "none";
-                      }}
-                    />
+                <Show
+                  when={!tab.is_loading}
+                  fallback={<span class="anim-tab-dot h-[7px] w-[7px] shrink-0 rounded-full bg-sky-400" />}
+                >
+                  <Show
+                    when={!isSettingsTab(tab.url)}
+                    fallback={<Settings size={13} stroke-width={2} class="shrink-0 text-text-muted" />}
+                  >
+                    <Show
+                      when={tab.favicon && !brokenFavicons()[tab.favicon]}
+                      fallback={<Globe size={13} stroke-width={1.9} class="shrink-0 text-text-dim" />}
+                    >
+                      <img
+                        class="h-3.5 w-3.5 shrink-0 rounded-[3px] object-contain"
+                        src={tab.favicon!}
+                        alt=""
+                        onError={() => {
+                          if (tab.favicon) {
+                            setBrokenFavicons((prev) => ({ ...prev, [tab.favicon!]: true }));
+                          }
+                        }}
+                      />
+                    </Show>
                   </Show>
                 </Show>
                 <span

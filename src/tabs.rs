@@ -705,8 +705,20 @@ impl TabManager {
         let new_tab_proxy = proxy.clone();
         let ipc_proxy = proxy.clone();
 
-        let webview = with_system_theme(WebViewBuilder::new_with_web_context(web_context), incognito)
-            .with_url(&initial_url)
+        let builder = with_system_theme(WebViewBuilder::new_with_web_context(web_context), incognito);
+        // Load embedded settings.html via with_html so IPC never drops on Windows user paths containing spaces.
+        let is_embedded_settings = initial_url
+            .replace("%20", " ")
+            .replace('\\', "/")
+            .to_lowercase()
+            .ends_with("/g-browse/settings.html")
+            || initial_url.eq_ignore_ascii_case(crate::storage::SETTINGS_SENTINEL);
+        let builder = if is_embedded_settings {
+            builder.with_html(include_str!("../ui/dist/settings.html"))
+        } else {
+            builder.with_url(&initial_url)
+        };
+        let webview = builder
             .with_bounds(bounds)
             .with_initialization_script(SHORTCUT_SCRIPT)
             .with_ipc_handler(move |req| {
@@ -738,7 +750,7 @@ impl TabManager {
                         | Some("remove_history")
                         | Some("remove_bookmark")
                         | Some("check_updates")
-                        | Some("install_update")
+                        | Some("restart_to_update")
                         | Some("toggle_gblock_global") => {
                             let _ = ipc_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
                         }

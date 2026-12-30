@@ -30,7 +30,7 @@ use storage::{
     is_settings_url, profile_dir, settings_page_url,
 };
 use tabs::TabManager;
-use updater::{CURRENT_VERSION, ReleaseInfo, UpdateStatus};
+use updater::{CURRENT_VERSION, UpdateStatus};
 
 const BASE_TOOLBAR_HEIGHT: f64 = 82.0;
 const GBLOCK_POPUP_WIDTH: f64 = 296.0;
@@ -247,21 +247,31 @@ fn push_settings_data(
         return;
     };
     let script = format!("window.__gbrowseSetSettingsData && window.__gbrowseSetSettingsData({encoded});");
+    let mut sent = false;
     for tab in &manager.tabs {
         if is_settings_url(&tab.url, settings_file_url)
             && let Some(wv) = &tab.webview
         {
             let _ = wv.evaluate_script(&script);
+            sent = true;
         }
+    }
+    if !sent
+        && let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref())
+    {
+        let _ = wv.evaluate_script(&script);
     }
 }
 
 fn main() -> wry::Result<()> {
     updater::cleanup_old_binary();
     let incognito = std::env::args().any(|a| a == "--incognito");
-    let mut pending_update: Option<ReleaseInfo> = None;
+    let mut staged_update_tag: Option<String> = None;
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // Silently check for updates & stage g-browse.exe.new in the background (applied on close/restart).
+    updater::check_and_stage_update_async(proxy.clone(), false);
 
     let window_icon = Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok();
 
@@ -861,11 +871,14 @@ fn main() -> wry::Result<()> {
                 );
             }
             "check_updates" => {
-                updater::check_for_updates_async(proxy.clone());
+                updater::check_and_stage_update_async(proxy.clone(), true);
             }
-            "install_update" => {
-                if let Some(info) = pending_update.clone() {
-                    updater::install_update_async(info, proxy.clone());
+            "restart_to_update" => {
+                if !incognito {
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                }
+                if updater::apply_staged_update(true) {
+                    *control_flow = ControlFlow::Exit;
                 }
             }
             _ => {}
@@ -877,7 +890,12 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                storage.save_session(&manager.saved_tabs(), manager.active_index);
+                if !incognito {
+                    storage.save_session(&manager.saved_tabs(), manager.active_index);
+                }
+                if staged_update_tag.is_some() {
+                    updater::apply_staged_update(false);
+                }
                 *control_flow = ControlFlow::Exit;
             }
 
@@ -1264,6 +1282,18 @@ fn main() -> wry::Result<()> {
                     }
                     Some("request_settings_data") => {
                         push_settings_data(&manager, &storage, &gblock, &settings_url);
+                        if let Some(tag) = &staged_update_tag
+                            && let Ok(encoded) =
+                                serde_json::to_string(&json!({ "status": "ready", "tag": tag }))
+                        {
+                            let script = format!(
+                                "window.__gbrowseSetUpdateState && window.__gbrowseSetUpdateState({encoded});"
+                            );
+                            if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref())
+                            {
+                                let _ = wv.evaluate_script(&script);
+                            }
+                        }
                     }
                     Some("toolbar_height") => {
                         if let Some(h) = value.get("height").and_then(Value::as_f64) {
@@ -1284,7 +1314,12 @@ fn main() -> wry::Result<()> {
                         window.set_maximized(!window.is_maximized());
                     }
                     Some("win_close") => {
-                        storage.save_session(&manager.saved_tabs(), manager.active_index);
+                        if !incognito {
+                            storage.save_session(&manager.saved_tabs(), manager.active_index);
+                        }
+                        if staged_update_tag.is_some() {
+                            updater::apply_staged_update(false);
+                        }
                         *control_flow = ControlFlow::Exit;
                     }
                     Some("win_drag") => {
@@ -1296,6 +1331,9 @@ fn main() -> wry::Result<()> {
             }
 
             Event::UserEvent(UserEvent::TabUrlChanged { tab_id, url }) => {
+                if url == "about:blank" || url.starts_with("data:") {
+                    return;
+                }
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     let is_active = idx == manager.active_index;
                     let title = if let Some(tab) = manager.tabs.get_mut(idx) {
@@ -1384,7 +1422,7 @@ fn main() -> wry::Result<()> {
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     if let Some(tab) = manager.tabs.get_mut(idx) {
                         tab.is_loading = is_loading;
-                        if !url.is_empty() {
+                        if !url.is_empty() && url != "about:blank" && !url.starts_with("data:") {
                             tab.url = url.clone();
                             if let Ok(mut u) = tab.shared_url.lock() {
                                 *u = url.clone();
@@ -1550,14 +1588,14 @@ fn main() -> wry::Result<()> {
 
             Event::UserEvent(UserEvent::UpdateCheckResult(status)) => {
                 let payload = match status {
-                    UpdateStatus::UpToDate => {
-                        pending_update = None;
-                        json!({ "status": "up_to_date" })
+                    UpdateStatus::UpToDate => json!({ "status": "up_to_date" }),
+                    UpdateStatus::Downloading(tag) => {
+                        json!({ "status": "downloading", "tag": tag })
                     }
-                    UpdateStatus::Available(info) => {
-                        let tag = info.tag_name.clone();
-                        pending_update = Some(info);
-                        json!({ "status": "available", "tag": tag })
+                    UpdateStatus::ReadyToRestart(info) => {
+                        let tag = info.tag_name;
+                        staged_update_tag = Some(tag.clone());
+                        json!({ "status": "ready", "tag": tag })
                     }
                     UpdateStatus::Error(err) => {
                         json!({ "status": "error", "message": err })

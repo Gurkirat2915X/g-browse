@@ -26,7 +26,10 @@ fn write_embedded_page(filename: &str, html: &str) -> String {
     let path = dir.join(filename);
     let _ = fs::write(&path, html);
 
-    let normalized = path.to_string_lossy().replace('\\', "/");
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
     if normalized.starts_with('/') {
         format!("file://{normalized}")
     } else {
