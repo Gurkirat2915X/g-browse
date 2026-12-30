@@ -36,6 +36,38 @@ fn target_profile_dir(out_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn find_msvc_rc() -> Option<PathBuf> {
+    if let Ok(output) = Command::new("where.exe").arg("rc.exe").output()
+        && output.status.success()
+        && let Some(first) = String::from_utf8_lossy(&output.stdout).lines().next()
+    {
+        let p = PathBuf::from(first.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // Fallback: search standard Windows 10/11 SDK locations (GitHub Actions windows-latest).
+    let kits_roots = [
+        r"C:\Program Files (x86)\Windows Kits\10\bin",
+        r"C:\Program Files\Windows Kits\10\bin",
+    ];
+    for root in kits_roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        versions.sort();
+        for dir in versions.into_iter().rev() {
+            let candidate = dir.join("x64").join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/app.rc");
@@ -43,8 +75,13 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    if target_os == "windows" && target_env == "gnu" {
-        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    if target_os != "windows" {
+        return;
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+
+    if target_env == "gnu" {
         let res_obj = out_dir.join("g-browse-icon.o");
 
         let status = Command::new("windres")
@@ -69,5 +106,22 @@ fn main() {
             let dll_dst = profile_dir.join("WebView2Loader.dll");
             let _ = fs::copy(&dll_src, &dll_dst);
         }
+    } else if target_env == "msvc" {
+        let res_file = out_dir.join("g-browse-icon.res");
+        let rc = find_msvc_rc().expect("failed to locate Windows SDK rc.exe for MSVC icon build");
+
+        let status = Command::new(rc)
+            .args([
+                "/nologo",
+                "/fo",
+                res_file.to_str().expect("invalid OUT_DIR path"),
+                "assets/app.rc",
+            ])
+            .status()
+            .expect("failed to run rc.exe");
+
+        assert!(status.success(), "rc.exe failed to compile assets/app.rc");
+
+        println!("cargo:rustc-link-arg-bins={}", res_file.display());
     }
 }
