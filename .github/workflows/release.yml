@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach assets to (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -13,6 +19,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $ver = $tag.TrimStart('v', 'V')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -33,7 +50,7 @@ jobs:
       - name: Build Windows installer (Inno Setup)
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart('v', 'V')
+          $ver = "${{ steps.meta.outputs.version }}"
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
             $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -49,7 +66,7 @@ jobs:
       - name: Generate SHA-256 checksum & zip
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
           $exe = "target\release\g-browse.exe"
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           "$hash  g-browse.exe" | Out-File -Encoding ascii "target\release\g-browse.exe.sha256"
@@ -58,9 +75,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          tag_name: ${{ steps.meta.outputs.tag }}
           files: |
             target/release/g-browse.exe
             target/release/g-browse.exe.sha256
-            target/release/g-browse-${{ github.ref_name }}-windows-x64.zip
+            target/release/g-browse-${{ steps.meta.outputs.tag }}-windows-x64.zip
             target/installer/*.exe
