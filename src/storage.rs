@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -121,6 +123,8 @@ pub struct Storage {
     dir: PathBuf,
     pub history: Vec<HistoryEntry>,
     pub bookmarks: Vec<Bookmark>,
+    writer_tx: Option<Sender<(PathBuf, Value)>>,
+    writer_handle: Option<JoinHandle<()>>,
 }
 
 impl Storage {
@@ -131,10 +135,31 @@ impl Storage {
         let history = load_history(&dir.join("history.json"));
         let bookmarks = load_bookmarks(&dir.join("bookmarks.json"));
 
+        let (tx, rx) = mpsc::channel::<(PathBuf, Value)>();
+        let writer_handle = thread::Builder::new()
+            .name("gbrowse-storage".to_string())
+            .spawn(move || {
+                while let Ok((path, value)) = rx.recv() {
+                    let _ = write_json(&path, &value);
+                }
+            })
+            .ok();
+
         Self {
             dir,
             history,
             bookmarks,
+            writer_tx: Some(tx),
+            writer_handle,
+        }
+    }
+
+    fn write_async(&self, filename: &str, value: Value) {
+        let path = self.dir.join(filename);
+        if let Some(tx) = &self.writer_tx {
+            let _ = tx.send((path, value));
+        } else {
+            let _ = write_json(&path, &value);
         }
     }
 
@@ -190,7 +215,7 @@ impl Storage {
             "active_index": active_index,
             "tabs": arr,
         });
-        let _ = write_json(&self.dir.join("session.json"), &payload);
+        self.write_async("session.json", payload);
     }
 
     pub fn record_visit(&mut self, url: &str, title: &str) {
@@ -239,9 +264,17 @@ impl Storage {
         self.save_history();
     }
 
+    pub fn remove_history_entry(&mut self, url: &str) {
+        if let Some(pos) = self.history.iter().position(|h| h.url == url) {
+            self.history.remove(pos);
+            self.save_history();
+        }
+    }
+
     pub fn remove_bookmark(&mut self, url: &str) {
-        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
-            self.bookmarks.remove(pos);
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|b| b.url != url);
+        if self.bookmarks.len() != before {
             self.save_bookmarks();
         }
     }
@@ -250,7 +283,6 @@ impl Storage {
         let arr: Vec<Value> = self
             .history
             .iter()
-            .take(150)
             .map(|h| {
                 json!({
                     "url": h.url,
@@ -361,7 +393,7 @@ impl Storage {
                 })
             })
             .collect();
-        let _ = write_json(&self.dir.join("history.json"), &Value::Array(arr));
+        self.write_async("history.json", Value::Array(arr));
     }
 
     fn save_bookmarks(&self) {
@@ -376,7 +408,16 @@ impl Storage {
                 })
             })
             .collect();
-        let _ = write_json(&self.dir.join("bookmarks.json"), &Value::Array(arr));
+        self.write_async("bookmarks.json", Value::Array(arr));
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        drop(self.writer_tx.take());
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 

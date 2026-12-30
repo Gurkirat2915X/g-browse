@@ -11,9 +11,11 @@ function DownloadsPopupApp() {
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape") postIpc({ type: "downloads_popup_close" });
   };
+  const onBlur = () => postIpc({ type: "downloads_popup_close" });
 
   onMount(() => {
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
     window.__gbrowseSetIncognito = (on) => {
       if (on) document.documentElement.dataset.incognito = "true";
       else delete document.documentElement.dataset.incognito;
@@ -25,6 +27,7 @@ function DownloadsPopupApp() {
 
   onCleanup(() => {
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("blur", onBlur);
   });
 
   return (

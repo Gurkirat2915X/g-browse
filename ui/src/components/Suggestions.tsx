@@ -10,23 +10,22 @@ interface SuggestionsProps {
 
 export function Suggestions(props: SuggestionsProps) {
   return (
-    <div class="suggestions">
+    <div class="flex flex-col gap-0.5 border-b border-border bg-bg-panel px-2 pt-1 pb-1.5">
       <For each={props.items}>
         {(item, idx) => (
           <div
-            classList={{
-              "suggestion-item": true,
-              selected: idx() === props.selectedIndex,
-            }}
+            class="flex h-[30px] cursor-pointer items-center gap-2 rounded-md px-2.5 text-xs transition-colors hover:bg-bg-hover"
+            classList={{ "bg-bg-hover": idx() === props.selectedIndex }}
             onMouseDown={(e) => {
               e.preventDefault();
               props.onPick(item.url);
             }}
           >
             <span
+              class="flex w-3.5 shrink-0 items-center justify-center"
               classList={{
-                "suggestion-kind": true,
-                history: item.kind === "history",
+                "text-yellow-500": item.kind === "bookmark",
+                "text-dl-fg": item.kind === "history",
               }}
             >
               {item.kind === "bookmark" ? (
@@ -35,8 +34,10 @@ export function Suggestions(props: SuggestionsProps) {
                 <History size={12} stroke-width={2} />
               )}
             </span>
-            <span class="suggestion-title">{item.title || item.url}</span>
-            <span class="suggestion-url">{item.url}</span>
+            <span class="max-w-[42%] truncate font-medium text-text">
+              {item.title || item.url}
+            </span>
+            <span class="flex-1 truncate text-text-dim">{item.url}</span>
           </div>
         )}
       </For>

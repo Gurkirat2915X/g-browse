@@ -157,38 +157,19 @@ impl MediaController {
                                 } else if out.stdout.starts_with(&[0x89, b'P', b'N', b'G']) {
                                     "png"
                                 } else {
-                                    eprintln!(
-                                        "[G-browse SMTC] skipping non-JPEG/PNG artwork ({} bytes) for {}",
-                                        out.stdout.len(),
-                                        fetch_url
-                                    );
                                     return;
                                 };
                                 let path = crate::storage::app_data_dir()
                                     .join(format!("now-playing.{ext}"));
-                                if let Err(err) = std::fs::write(&path, &out.stdout) {
-                                    eprintln!("[G-browse SMTC] write artwork failed: {err}");
+                                if std::fs::write(&path, &out.stdout).is_err() {
                                     return;
                                 }
-                                eprintln!(
-                                    "[G-browse SMTC] saved {ext} artwork ({} bytes) -> {}",
-                                    out.stdout.len(),
-                                    path.display()
-                                );
                                 let _ = proxy.send_event(UserEvent::ArtworkFetched {
                                     url: fetch_url,
                                     path,
                                 });
                             }
-                            Ok(out) => {
-                                eprintln!(
-                                    "[G-browse SMTC] curl failed ({}) for {}",
-                                    out.status, fetch_url
-                                );
-                            }
-                            Err(err) => {
-                                eprintln!("[G-browse SMTC] failed to launch curl.exe: {err}");
-                            }
+                            Ok(_) | Err(_) => {}
                         }
                     });
                 }
@@ -212,20 +193,15 @@ impl MediaController {
         // supported by the Windows 11 SMTC flyout AND never blocks the UI thread!
         let path_str = path.to_string_lossy().to_string();
         let smtc = self.smtc.clone();
-        let op = match windows::Storage::StorageFile::GetFileFromPathAsync(
+        let Ok(op) = windows::Storage::StorageFile::GetFileFromPathAsync(
             &windows_core::HSTRING::from(path_str.as_str()),
-        ) {
-            Ok(op) => op,
-            Err(err) => {
-                eprintln!("[G-browse SMTC] GetFileFromPathAsync failed: {err}");
-                return;
-            }
+        ) else {
+            return;
         };
 
         let handler = windows_future::AsyncOperationCompletedHandler::new(
             move |async_op, status| {
                 if status != windows_future::AsyncStatus::Completed {
-                    eprintln!("[G-browse SMTC] GetFileFromPathAsync status: {status:?}");
                     return Ok(());
                 }
                 if let Ok(async_op) = async_op.ok()
@@ -237,21 +213,13 @@ impl MediaController {
                     && let Ok(updater) = smtc.DisplayUpdater()
                 {
                     let _ = updater.SetType(windows::Media::MediaPlaybackType::Music);
-                    if let Err(err) = updater.SetThumbnail(&stream_ref) {
-                        eprintln!("[G-browse SMTC] SetThumbnail failed: {err}");
-                    }
-                    if let Err(err) = updater.Update() {
-                        eprintln!("[G-browse SMTC] Update failed: {err}");
-                    } else {
-                        eprintln!("[G-browse SMTC] thumbnail updated via CreateFromFile!");
-                    }
+                    let _ = updater.SetThumbnail(&stream_ref);
+                    let _ = updater.Update();
                 }
                 Ok(())
             },
         );
-        if let Err(err) = op.SetCompleted(&handler) {
-            eprintln!("[G-browse SMTC] SetCompleted failed: {err}");
-        }
+        let _ = op.SetCompleted(&handler);
     }
 }
 

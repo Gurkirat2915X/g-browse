@@ -14,9 +14,11 @@ function GBlockPopupApp() {
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape") postIpc({ type: "gblock_popup_close" });
   };
+  const onBlur = () => postIpc({ type: "gblock_popup_close" });
 
   onMount(() => {
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
     window.__gbrowseSetIncognito = (on) => {
       if (on) document.documentElement.dataset.incognito = "true";
       else delete document.documentElement.dataset.incognito;
@@ -31,6 +33,7 @@ function GBlockPopupApp() {
 
   onCleanup(() => {
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("blur", onBlur);
   });
 
   return (

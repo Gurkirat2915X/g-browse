@@ -30,6 +30,22 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v', 'V')
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) {
+              $iscc = $candidate
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          & $iscc "/DMyAppVersion=$ver" "installer\g-browse.iss"
+
       - name: Generate SHA-256 checksum & zip
         shell: pwsh
         run: |
@@ -47,3 +63,4 @@ jobs:
             target/release/g-browse.exe
             target/release/g-browse.exe.sha256
             target/release/g-browse-${{ github.ref_name }}-windows-x64.zip
+            target/installer/*.exe

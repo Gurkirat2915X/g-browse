@@ -4,7 +4,9 @@
 ;   cd .. && cargo build --release
 
 #define MyAppName "G-browse"
+#ifndef MyAppVersion
 #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "Gurkirat2915X"
 #define MyAppExeName "g-browse.exe"
 #define MyAppURL "https://github.com/Gurkirat2915X/g-browse"
@@ -33,6 +35,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\G-browse"; Filename: "{app}\{#MyAppExeName}"

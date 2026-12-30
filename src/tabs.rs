@@ -54,8 +54,139 @@ const SHORTCUT_SCRIPT: &str = r#"
     } else if (e.key === "F5") {
       e.preventDefault();
       send("reload");
+    } else if (e.key === "F11") {
+      e.preventDefault();
+      send("toggle_fullscreen");
     }
   }, true);
+
+  // Fullscreen exit hint & top-edge floating X button.
+  let fsToast = null;
+  let fsTimer = null;
+  let fsActive = false;
+
+  const ensureFsToast = () => {
+    if (fsToast) return fsToast;
+    const el = document.createElement("div");
+    el.id = "__gbrowse-fs-toast";
+    el.style.cssText = [
+      "position:fixed",
+      "top:16px",
+      "left:50%",
+      "transform:translate(-50%, -20px)",
+      "z-index:2147483647",
+      "display:flex",
+      "align-items:center",
+      "gap:10px",
+      "padding:8px 14px 8px 16px",
+      "border-radius:999px",
+      "background:rgba(15,18,24,0.88)",
+      "color:#f8fafc",
+      "border:1px solid rgba(255,255,255,0.16)",
+      "backdrop-filter:blur(12px)",
+      "box-shadow:0 10px 30px rgba(0,0,0,0.45)",
+      "font:13px/1.2 system-ui,-apple-system,Segoe UI,sans-serif",
+      "opacity:0",
+      "pointer-events:none",
+      "transition:opacity 180ms ease, transform 180ms ease",
+      "user-select:none",
+    ].join(";");
+
+    const label = document.createElement("span");
+    label.innerHTML = 'Press <kbd style="padding:2px 6px;border-radius:5px;border:1px solid rgba(255,255,255,0.28);background:rgba(255,255,255,0.1);font:600 11px system-ui,sans-serif;">F11</kbd> or <kbd style="padding:2px 6px;border-radius:5px;border:1px solid rgba(255,255,255,0.28);background:rgba(255,255,255,0.1);font:600 11px system-ui,sans-serif;">Esc</kbd> to exit full screen';
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "✕";
+    btn.title = "Exit full screen";
+    btn.style.cssText = [
+      "display:inline-flex",
+      "align-items:center",
+      "justify-content:center",
+      "width:22px",
+      "height:22px",
+      "border:none",
+      "border-radius:999px",
+      "background:rgba(255,255,255,0.14)",
+      "color:#ffffff",
+      "font-size:12px",
+      "cursor:pointer",
+    ].join(";");
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      send("exit_fullscreen");
+    });
+
+    el.appendChild(label);
+    el.appendChild(btn);
+    (document.body || document.documentElement)?.appendChild(el);
+    fsToast = el;
+    return el;
+  };
+
+  const showFsToast = (ms) => {
+    const el = ensureFsToast();
+    if (!el) return;
+    clearTimeout(fsTimer);
+    el.style.opacity = "1";
+    el.style.transform = "translate(-50%, 0)";
+    el.style.pointerEvents = "auto";
+    fsTimer = setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transform = "translate(-50%, -20px)";
+      el.style.pointerEvents = "none";
+    }, ms);
+  };
+
+  window.__gbrowseFullscreenUi = (active) => {
+    fsActive = !!active;
+    if (fsActive) {
+      showFsToast(3200);
+    } else if (fsToast) {
+      clearTimeout(fsTimer);
+      fsToast.style.opacity = "0";
+      fsToast.style.transform = "translate(-50%, -20px)";
+      fsToast.style.pointerEvents = "none";
+    }
+  };
+
+  window.addEventListener("keydown", (e) => {
+    if (fsActive && e.key === "Escape") {
+      send("exit_fullscreen");
+    }
+  }, true);
+
+  document.addEventListener("mousemove", (e) => {
+    if (fsActive && e.clientY <= 6) {
+      showFsToast(2400);
+    }
+  }, { passive: true });
+
+  // Keep the address bar in sync for single-page apps (pushState / replaceState / popstate / hashchange).
+  let lastHref = location.href;
+  const reportUrlChange = () => {
+    try {
+      const next = location.href;
+      if (next && next !== lastHref) {
+        lastHref = next;
+        window.ipc.postMessage(JSON.stringify({ type: "url_change", url: next }));
+      }
+    } catch (_) {}
+  };
+  const origPushState = history.pushState;
+  history.pushState = function () {
+    const res = origPushState.apply(this, arguments);
+    reportUrlChange();
+    return res;
+  };
+  const origReplaceState = history.replaceState;
+  history.replaceState = function () {
+    const res = origReplaceState.apply(this, arguments);
+    reportUrlChange();
+    return res;
+  };
+  window.addEventListener("popstate", reportUrlChange);
+  window.addEventListener("hashchange", reportUrlChange);
 
   // Subtle hover link preview pill (bottom-left corner).
   let previewEl = null;
@@ -137,7 +268,9 @@ const SHORTCUT_SCRIPT: &str = r#"
 
   const reportMediaMeta = () => {
     try {
+      if (document.hidden && !document.querySelector("video, audio")) return;
       const meta = navigator.mediaSession?.metadata;
+      if (!meta && !document.querySelector("video, audio")) return;
       const title = meta?.title || document.title || "";
       const artist = meta?.artist || "";
       const artwork = pickArtwork();
@@ -180,31 +313,76 @@ pub struct Tab {
 #[cfg(target_os = "windows")]
 fn detect_windows_theme() -> wry::Theme {
     use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let output = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "/v",
-            "AppsUseLightTheme",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    static CACHED_THEME: OnceLock<wry::Theme> = OnceLock::new();
+    *CACHED_THEME.get_or_init(|| {
+        let output = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
 
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if text.contains("0x0") {
-            return wry::Theme::Dark;
+        if let Ok(out) = output {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("0x0") {
+                return wry::Theme::Dark;
+            }
+            if text.contains("0x1") {
+                return wry::Theme::Light;
+            }
         }
-        if text.contains("0x1") {
-            return wry::Theme::Light;
-        }
-    }
-    wry::Theme::Auto
+        wry::Theme::Auto
+    })
 }
 
+pub fn theme_bg_rgb(incognito: bool) -> (u8, u8, u8) {
+    if incognito {
+        return (22, 16, 36); // #161024 deep purple
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match detect_windows_theme() {
+            wry::Theme::Light => (244, 246, 249), // #f4f6f9
+            _ => (17, 19, 24),                    // #111318
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (17, 19, 24)
+    }
+}
+
+/// Paints the native Win32 parent window background with the active browser theme color
+/// so there is zero white flash on boot or window resize.
+#[cfg(target_os = "windows")]
+pub fn apply_window_bg_brush(window: &Window, incognito: bool) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, InvalidateRect};
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
+
+    let (r, g, b) = theme_bg_rgb(incognito);
+    // Win32 COLORREF is 0x00BBGGRR.
+    let color = COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16));
+    let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush.0 as isize);
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_window_bg_brush(_window: &Window, _incognito: bool) {}
+
 pub fn with_system_theme<'a>(builder: WebViewBuilder<'a>, incognito: bool) -> WebViewBuilder<'a> {
+    let (r, g, b) = theme_bg_rgb(incognito);
     #[cfg(target_os = "windows")]
     {
         use wry::WebViewBuilderExtWindows;
@@ -213,30 +391,20 @@ pub fn with_system_theme<'a>(builder: WebViewBuilder<'a>, incognito: bool) -> We
         } else {
             detect_windows_theme()
         };
-        // Match background color to OS theme (or deep purple for Incognito) so tabs never flash white.
-        let bg = if incognito {
-            (22, 16, 36, 255)
-        } else {
-            match theme {
-                wry::Theme::Light => (244, 246, 249, 255),
-                _ => (17, 19, 24, 255),
-            }
-        };
         // Disable WebView2's built-in SMTC so G-browse owns the Windows "Now Playing" card.
         builder
             .with_theme(theme)
-            .with_background_color(bg)
+            .with_background_color((r, g, b, 255))
             .with_incognito(incognito)
-            .with_additional_browser_args("--disable-features=HardwareMediaKeyHandling")
+            .with_additional_browser_args(
+                "--disable-features=HardwareMediaKeyHandling --enable-gpu-rasterization --enable-zero-copy",
+            )
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let bg = if incognito {
-            (22, 16, 36, 255)
-        } else {
-            (17, 19, 24, 255)
-        };
-        builder.with_background_color(bg).with_incognito(incognito)
+        builder
+            .with_background_color((r, g, b, 255))
+            .with_incognito(incognito)
     }
 }
 
@@ -298,6 +466,39 @@ pub fn bring_to_front(wv: &WebView) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn bring_to_front(_wv: &WebView) {}
+
+#[cfg(target_os = "windows")]
+fn attach_fullscreen_listener(
+    wv: &WebView,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    use windows_core::BOOL;
+    use wry::WebViewExtWindows;
+
+    let core = wv.webview();
+    let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+        if let Some(core) = sender {
+            let mut is_fs = BOOL::default();
+            if unsafe { core.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
+                let _ = proxy.send_event(UserEvent::FullscreenChanged(is_fs.as_bool()));
+            }
+        }
+        Ok(())
+    }));
+
+    let mut token: i64 = 0;
+    unsafe {
+        let _ = core.add_ContainsFullScreenElementChanged(&handler, &mut token);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_fullscreen_listener(
+    _wv: &WebView,
+    _proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+}
 
 #[cfg(target_os = "windows")]
 fn attach_audio_listener(
@@ -480,6 +681,16 @@ impl TabManager {
                         Some("page_click") => {
                             let _ = ipc_proxy.send_event(UserEvent::ClosePopups);
                         }
+                        Some("url_change") => {
+                            if let Some(url) = val.get("url").and_then(Value::as_str)
+                                && (url.starts_with("http://") || url.starts_with("https://"))
+                            {
+                                let _ = ipc_proxy.send_event(UserEvent::TabUrlChanged {
+                                    tab_id,
+                                    url: url.to_string(),
+                                });
+                            }
+                        }
                         Some("shortcut") => {
                             if let Some(cmd) = val.get("cmd").and_then(Value::as_str) {
                                 let _ = ipc_proxy.send_event(UserEvent::Shortcut(cmd.to_string()));
@@ -489,9 +700,11 @@ impl TabManager {
                         | Some("open_filters")
                         | Some("open_downloads_folder")
                         | Some("clear_history")
+                        | Some("remove_history")
                         | Some("remove_bookmark")
                         | Some("check_updates")
-                        | Some("install_update") => {
+                        | Some("install_update")
+                        | Some("toggle_gblock_global") => {
                             let _ = ipc_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
                         }
                         Some("media_meta") => {
@@ -543,6 +756,7 @@ impl TabManager {
             .build_as_child(window)?;
 
         attach_audio_listener(&webview, tab_id, proxy.clone());
+        attach_fullscreen_listener(&webview, proxy.clone());
         #[cfg(target_os = "windows")]
         {
             use tao::platform::windows::WindowExtWindows;

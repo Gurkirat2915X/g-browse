@@ -120,17 +120,18 @@ pub fn cleanup_old_binary() {
     }
 }
 
-fn curl_bytes(url: &str, timeout_secs: &str) -> Result<Vec<u8>, String> {
+fn curl_get(url: &str, timeout_secs: &str) -> Result<(u16, Vec<u8>), String> {
     let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     cmd.args([
         "-sL",
-        "--fail",
         "--max-time",
         timeout_secs,
         "-H",
         "Accept: application/vnd.github+json",
         "-H",
         &format!("User-Agent: g-browse/{CURRENT_VERSION}"),
+        "-w",
+        "\n%{http_code}",
         url,
     ]);
     #[cfg(target_os = "windows")]
@@ -142,9 +143,24 @@ fn curl_bytes(url: &str, timeout_secs: &str) -> Result<Vec<u8>, String> {
 
     let out = cmd.output().map_err(|e| format!("curl failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!("request returned {}", out.status));
+        return Err(format!("network error ({})", out.status));
     }
-    Ok(out.stdout)
+
+    let raw = out.stdout;
+    if let Some(pos) = raw.iter().rposition(|&b| b == b'\n') {
+        let code_str = String::from_utf8_lossy(&raw[pos + 1..]).trim().to_string();
+        let status_code = code_str.parse::<u16>().unwrap_or(0);
+        return Ok((status_code, raw[..pos].to_vec()));
+    }
+    Ok((0, raw))
+}
+
+fn curl_bytes(url: &str, timeout_secs: &str) -> Result<Vec<u8>, String> {
+    let (status, body) = curl_get(url, timeout_secs)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(body)
 }
 
 fn parse_release_json(raw: &[u8]) -> Result<Option<ReleaseInfo>, String> {
@@ -220,9 +236,15 @@ fn parse_release_json(raw: &[u8]) -> Result<Option<ReleaseInfo>, String> {
 pub fn check_for_updates_async(proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
         let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
-        let status = match curl_bytes(&url, "10").and_then(|bytes| parse_release_json(&bytes)) {
-            Ok(Some(info)) => UpdateStatus::Available(info),
-            Ok(None) => UpdateStatus::UpToDate,
+        let status = match curl_get(&url, "10") {
+            // 404 simply means no GitHub Release has been published yet.
+            Ok((404, _)) => UpdateStatus::UpToDate,
+            Ok((code, bytes)) if (200..300).contains(&code) => match parse_release_json(&bytes) {
+                Ok(Some(info)) => UpdateStatus::Available(info),
+                Ok(None) => UpdateStatus::UpToDate,
+                Err(err) => UpdateStatus::Error(err),
+            },
+            Ok((code, _)) => UpdateStatus::Error(format!("GitHub API returned HTTP {code}")),
             Err(err) => UpdateStatus::Error(err),
         };
         let _ = proxy.send_event(UserEvent::UpdateCheckResult(status));

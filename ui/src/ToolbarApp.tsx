@@ -3,7 +3,7 @@ import { FindBar } from "./components/FindBar";
 import { NavBar } from "./components/NavBar";
 import { Suggestions } from "./components/Suggestions";
 import { TabStrip } from "./components/TabStrip";
-import { postIpc, type SuggestionItem, type TabItem } from "./ipc";
+import { postIpc, type NowPlayingData, type SuggestionItem, type TabItem } from "./ipc";
 
 const BASE_HEIGHT = 82;
 const FIND_HEIGHT = 38;
@@ -20,6 +20,15 @@ export function ToolbarApp() {
 
   const [gblockEnabled, setGblockEnabled] = createSignal(true);
   const [gblockCount, setGblockCount] = createSignal(0);
+  const [nowPlaying, setNowPlaying] = createSignal<NowPlayingData>({
+    is_playing: false,
+    tab_id: 0,
+    title: "",
+    artist: "",
+    artwork: "",
+    is_muted: false,
+  });
+  const [bands, setBands] = createSignal<number[]>([0, 0, 0, 0, 0, 0]);
 
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
@@ -128,8 +137,17 @@ export function ToolbarApp() {
     }
   };
 
+  const handlePointerDown = (e: PointerEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-popup-toggle="true"]')) return;
+    postIpc({ type: "gblock_popup_close" });
+    postIpc({ type: "downloads_popup_close" });
+    postIpc({ type: "island_popup_close" });
+  };
+
   onMount(() => {
     window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("pointerdown", handlePointerDown);
 
     window.__gbrowseSetTabs = (payload) => {
       setTabs(payload.tabs);
@@ -194,10 +212,19 @@ export function ToolbarApp() {
       setGblockEnabled(Boolean(enabled));
       setGblockCount(count || 0);
     };
+
+    window.__gbrowseSetNowPlaying = (payload) => {
+      if (payload) setNowPlaying(payload);
+    };
+
+    window.__gbrowseSetAudioBands = (next) => {
+      if (Array.isArray(next)) setBands(next);
+    };
   });
 
   onCleanup(() => {
     window.removeEventListener("keydown", handleKeyDown);
+    window.removeEventListener("pointerdown", handlePointerDown);
     clearTimeout(suggestTimer);
     clearTimeout(dlTimer);
   });
@@ -254,7 +281,7 @@ export function ToolbarApp() {
   };
 
   return (
-    <div class="chrome">
+    <div class="flex w-full flex-col">
       <TabStrip
         tabs={tabs()}
         activeId={activeId()}
@@ -278,6 +305,8 @@ export function ToolbarApp() {
         canGoForward={canGoForward()}
         gblockEnabled={gblockEnabled()}
         gblockCount={gblockCount()}
+        nowPlaying={nowPlaying()}
+        bands={bands()}
         activeDownloads={activeDownloads()}
         downloadText={downloadText()}
         downloadDone={downloadDone()}
@@ -299,6 +328,12 @@ export function ToolbarApp() {
           closeSuggestions();
           setFindOpen(false);
           postIpc({ type: "gblock_popup_toggle" });
+        }}
+        onToggleIslandPanel={(e) => {
+          e.stopPropagation();
+          closeSuggestions();
+          setFindOpen(false);
+          postIpc({ type: "island_popup_toggle" });
         }}
         onToggleDownloadsPanel={(e) => {
           e.stopPropagation();

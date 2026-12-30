@@ -13,7 +13,9 @@ import {
   VenetianMask,
   X,
 } from "lucide-solid";
+import { DynamicIslandPill } from "./DynamicIslandPill";
 import { GBlockIcon } from "./GBlockIcon";
+import type { NowPlayingData } from "../ipc";
 
 interface NavBarProps {
   url: string;
@@ -23,6 +25,8 @@ interface NavBarProps {
   canGoForward: boolean;
   gblockEnabled: boolean;
   gblockCount: number;
+  nowPlaying: NowPlayingData;
+  bands: number[];
   activeDownloads: number;
   downloadText: string | null;
   downloadDone: boolean;
@@ -38,6 +42,7 @@ interface NavBarProps {
   onHome: () => void;
   onToggleBookmark: () => void;
   onToggleGBlockPanel: (e: MouseEvent) => void;
+  onToggleIslandPanel: (e: MouseEvent) => void;
   onToggleDownloadsPanel: (e: MouseEvent) => void;
   onToggleFind: () => void;
   onOpenIncognito: () => void;
@@ -45,14 +50,17 @@ interface NavBarProps {
   onDismissDownload: () => void;
 }
 
+const iconBtnClass =
+  "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:enabled:bg-bg-hover hover:enabled:text-text-strong disabled:cursor-default disabled:opacity-35";
+
 export function NavBar(props: NavBarProps) {
   const isSecure = () => props.url.startsWith("https://");
 
   return (
-    <div class="navbar">
+    <div class="relative flex h-[44px] items-center gap-1.5 border-b border-border bg-bg-nav px-2.5">
       <button
         type="button"
-        class="icon-btn"
+        class={iconBtnClass}
         disabled={!props.canGoBack}
         title="Back (Alt+Left)"
         onClick={props.onBack}
@@ -61,7 +69,7 @@ export function NavBar(props: NavBarProps) {
       </button>
       <button
         type="button"
-        class="icon-btn"
+        class={iconBtnClass}
         disabled={!props.canGoForward}
         title="Forward (Alt+Right)"
         onClick={props.onForward}
@@ -70,18 +78,18 @@ export function NavBar(props: NavBarProps) {
       </button>
       <button
         type="button"
-        class="icon-btn"
+        class={iconBtnClass}
         title={props.isLoading ? "Stop" : "Reload (Ctrl+R)"}
         onClick={props.onReloadOrStop}
       >
         {props.isLoading ? <X size={16} stroke-width={2} /> : <RotateCw size={15} stroke-width={2} />}
       </button>
-      <button type="button" class="icon-btn" title="Home" onClick={props.onHome}>
+      <button type="button" class={iconBtnClass} title="Home" onClick={props.onHome}>
         <Home size={15} stroke-width={2} />
       </button>
 
       <form
-        class="url-form"
+        class="flex h-[30px] flex-1 items-center gap-1.5 rounded-lg border border-border-input bg-bg-input pr-1.5 pl-3 transition-colors focus-within:border-accent"
         onSubmit={(e) => {
           e.preventDefault();
           props.onUrlSubmit();
@@ -89,7 +97,11 @@ export function NavBar(props: NavBarProps) {
       >
         <Show when={props.url.length > 0}>
           <span
-            classList={{ "url-lock": true, secure: isSecure() }}
+            class="inline-flex shrink-0 items-center"
+            classList={{
+              "text-shield-on": isSecure(),
+              "text-text-dim": !isSecure(),
+            }}
             title={isSecure() ? "Secure connection (HTTPS)" : "Not HTTPS"}
           >
             {isSecure() ? <Lock size={12} stroke-width={2.2} /> : <Globe size={12} stroke-width={2} />}
@@ -97,7 +109,7 @@ export function NavBar(props: NavBarProps) {
         </Show>
         <input
           ref={props.setInputRef}
-          class="url-input"
+          class="w-full flex-1 bg-transparent text-[13px] text-text outline-none select-text placeholder:text-text-dim"
           type="text"
           value={props.url}
           placeholder="Search Google or enter website URL"
@@ -110,21 +122,34 @@ export function NavBar(props: NavBarProps) {
         />
         <button
           type="button"
-          classList={{ "icon-btn": true, "star-btn": true, active: props.isBookmarked }}
+          class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent transition-colors hover:bg-bg-hover"
+          classList={{
+            "text-yellow-500": props.isBookmarked,
+            "text-text-icon": !props.isBookmarked,
+          }}
           title="Bookmark page (Ctrl+D)"
           onClick={props.onToggleBookmark}
         >
-          <Star
-            size={14}
-            stroke-width={2}
-            fill={props.isBookmarked ? "currentColor" : "none"}
-          />
+          <Star size={14} stroke-width={2} fill={props.isBookmarked ? "currentColor" : "none"} />
         </button>
       </form>
 
+      <Show when={props.nowPlaying.is_playing}>
+        <DynamicIslandPill
+          nowPlaying={props.nowPlaying}
+          bands={props.bands}
+          onClick={props.onToggleIslandPanel}
+        />
+      </Show>
+
       <button
         type="button"
-        classList={{ "gblock-btn": true, off: !props.gblockEnabled }}
+        data-popup-toggle="true"
+        class="inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-border-input bg-bg-input px-2 text-[11px] font-semibold transition-colors hover:bg-bg-hover [&_svg]:block [&_svg]:h-[15px] [&_svg]:w-[15px]"
+        classList={{
+          "text-shield-on": props.gblockEnabled,
+          "text-text-dim opacity-70": !props.gblockEnabled,
+        }}
         title={
           props.gblockEnabled
             ? `G-block active (${props.gblockCount} blocked) — click for controls`
@@ -138,36 +163,43 @@ export function NavBar(props: NavBarProps) {
 
       <button
         type="button"
-        class="icon-btn dl-nav-btn"
+        data-popup-toggle="true"
+        class={`relative ${iconBtnClass}`}
         title="Downloads"
         onClick={props.onToggleDownloadsPanel}
       >
         <Download size={15} stroke-width={2} />
         <Show when={props.activeDownloads > 0}>
-          <span class="dl-badge">{props.activeDownloads}</span>
+          <span class="absolute top-0.5 right-0.5 h-3.5 min-w-3.5 rounded-full bg-accent px-0.5 text-center text-[9px] font-bold leading-3.5 text-white">
+            {props.activeDownloads}
+          </span>
         </Show>
       </button>
 
-      <button type="button" class="icon-btn" title="Find in page (Ctrl+F)" onClick={props.onToggleFind}>
+      <button type="button" class={iconBtnClass} title="Find in page (Ctrl+F)" onClick={props.onToggleFind}>
         <Search size={15} stroke-width={2} />
       </button>
 
       <button
         type="button"
-        class="icon-btn"
+        class={iconBtnClass}
         title="New Incognito window (Ctrl+Shift+N)"
         onClick={props.onOpenIncognito}
       >
         <VenetianMask size={15} stroke-width={2} />
       </button>
 
-      <button type="button" class="icon-btn" title="Settings, History & Bookmarks" onClick={props.onOpenSettings}>
+      <button type="button" class={iconBtnClass} title="Settings, History & Bookmarks" onClick={props.onOpenSettings}>
         <Settings size={15} stroke-width={2} />
       </button>
 
       <Show when={props.downloadText}>
         <span
-          classList={{ "dl-pill": true, done: props.downloadDone }}
+          class="inline-flex max-w-[180px] shrink-0 cursor-pointer items-center truncate rounded-full px-2.5 py-1 text-[11px]"
+          classList={{
+            "bg-dl-done-bg text-dl-done-fg": props.downloadDone,
+            "bg-dl-bg text-dl-fg": !props.downloadDone,
+          }}
           title="Click to dismiss"
           onClick={props.onDismissDownload}
         >
@@ -175,7 +207,13 @@ export function NavBar(props: NavBarProps) {
         </span>
       </Show>
 
-      <div classList={{ progress: true, loading: props.isLoading }} />
+      <div
+        class="absolute bottom-0 left-0 h-0.5 bg-gradient-to-r from-sky-400 to-indigo-500 transition-opacity"
+        classList={{
+          "anim-loading-bar opacity-100": props.isLoading,
+          "w-0 opacity-0": !props.isLoading,
+        }}
+      />
     </div>
   );
 }

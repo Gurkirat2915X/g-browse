@@ -50,6 +50,7 @@ export interface BookmarkItem {
 
 export interface SettingsData {
   version?: string;
+  gblock_enabled?: boolean;
   history: HistoryItem[];
   bookmarks: BookmarkItem[];
   gblock_rules: number;
@@ -60,6 +61,15 @@ export interface UpdateState {
   status: "idle" | "checking" | "up_to_date" | "available" | "installing" | "error";
   tag?: string;
   message?: string;
+}
+
+export interface NowPlayingData {
+  is_playing: boolean;
+  tab_id: number;
+  title: string;
+  artist: string;
+  artwork: string;
+  is_muted: boolean;
 }
 
 export type OutboundMessage =
@@ -82,6 +92,9 @@ export type OutboundMessage =
   | { type: "gblock_popup_close" }
   | { type: "downloads_popup_toggle" }
   | { type: "downloads_popup_close" }
+  | { type: "island_popup_toggle" }
+  | { type: "island_popup_close" }
+  | { type: "island_media"; cmd: "play" | "pause" | "next" | "prev" }
   | { type: "reveal_download"; id: number }
   | { type: "cancel_download"; id: number }
   | { type: "toggle_mute"; id: number }
@@ -93,10 +106,12 @@ export type OutboundMessage =
   | { type: "open_incognito" }
   | { type: "open_downloads_folder" }
   | { type: "clear_history" }
+  | { type: "remove_history"; url: string }
   | { type: "remove_bookmark"; url: string }
   | { type: "request_settings_data" }
   | { type: "check_updates" }
   | { type: "install_update" }
+  | { type: "toggle_gblock_global" }
   | { type: "open_filters" }
   | { type: "suggest"; query: string }
   | { type: "find"; query: string; backwards: boolean }
@@ -119,6 +134,8 @@ declare global {
     __gbrowseSetIncognito?: (incognito: boolean) => void;
     __gbrowseSetSettingsData?: (data: SettingsData) => void;
     __gbrowseSetUpdateState?: (state: UpdateState) => void;
+    __gbrowseSetNowPlaying?: (data: NowPlayingData) => void;
+    __gbrowseSetAudioBands?: (bands: number[]) => void;
     __gbrowseFocusUrl?: () => void;
     __gbrowseOpenFind?: () => void;
     __gbrowseSetSuggestions?: (items: SuggestionItem[]) => void;

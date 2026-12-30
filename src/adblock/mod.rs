@@ -50,6 +50,7 @@ pub fn extract_host(url: &str) -> Option<String> {
 
 #[derive(Default)]
 struct GBlockState {
+    global_enabled: bool,
     blocked_domains: HashSet<String>,
     blocked_patterns: Vec<String>,
     allowlist: HashSet<String>,
@@ -69,7 +70,10 @@ impl GBlockEngine {
         let config_path = dir.join("config.json");
         let filters_path = dir.join("filters.txt");
 
-        let mut state = GBlockState::default();
+        let mut state = GBlockState {
+            global_enabled: true,
+            ..Default::default()
+        };
 
         for d in rules::DEFAULT_BLOCKED_DOMAINS {
             state.blocked_domains.insert((*d).to_lowercase());
@@ -110,16 +114,20 @@ impl GBlockEngine {
             let _ = fs::write(&filters_path, starter);
         }
 
-        // Load saved per-site allowlist.
+        // Load saved global toggle & per-site allowlist.
         if let Ok(raw) = fs::read_to_string(&config_path)
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(arr) = val.get("allowlist").and_then(Value::as_array)
         {
-            for item in arr {
-                if let Some(domain) = item.as_str() {
-                    let clean = domain.trim().to_lowercase();
-                    if !clean.is_empty() {
-                        state.allowlist.insert(clean);
+            if let Some(enabled) = val.get("global_enabled").and_then(Value::as_bool) {
+                state.global_enabled = enabled;
+            }
+            if let Some(arr) = val.get("allowlist").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(domain) = item.as_str() {
+                        let clean = domain.trim().to_lowercase();
+                        if !clean.is_empty() {
+                            state.allowlist.insert(clean);
+                        }
                     }
                 }
             }
@@ -131,11 +139,35 @@ impl GBlockEngine {
         }
     }
 
+    pub fn is_global_enabled(&self) -> bool {
+        self.state.read().map(|g| g.global_enabled).unwrap_or(true)
+    }
+
+    pub fn toggle_global(&self) -> bool {
+        let (enabled, snapshot) = {
+            let Ok(mut guard) = self.state.write() else {
+                return true;
+            };
+            guard.global_enabled = !guard.global_enabled;
+            let mut list: Vec<String> = guard.allowlist.iter().cloned().collect();
+            list.sort();
+            (guard.global_enabled, list)
+        };
+        let payload = json!({ "global_enabled": enabled, "allowlist": snapshot });
+        if let Ok(data) = serde_json::to_string_pretty(&payload) {
+            let _ = fs::write(&self.config_path, data);
+        }
+        enabled
+    }
+
     pub fn is_site_enabled(&self, page_url: &str) -> bool {
-        let Some(host) = extract_host(page_url) else {
+        let Ok(guard) = self.state.read() else {
             return true;
         };
-        let Ok(guard) = self.state.read() else {
+        if !guard.global_enabled {
+            return false;
+        }
+        let Some(host) = extract_host(page_url) else {
             return true;
         };
         !host_matches_set(&host, &guard.allowlist)
@@ -145,7 +177,7 @@ impl GBlockEngine {
         let Some(host) = extract_host(page_url) else {
             return true;
         };
-        let (enabled, snapshot) = {
+        let (global_enabled, enabled, snapshot) = {
             let Ok(mut guard) = self.state.write() else {
                 return true;
             };
@@ -157,10 +189,10 @@ impl GBlockEngine {
             };
             let mut list: Vec<String> = guard.allowlist.iter().cloned().collect();
             list.sort();
-            (enabled, list)
+            (guard.global_enabled, enabled, list)
         };
 
-        let payload = json!({ "allowlist": snapshot });
+        let payload = json!({ "global_enabled": global_enabled, "allowlist": snapshot });
         if let Ok(data) = serde_json::to_string_pretty(&payload) {
             let _ = fs::write(&self.config_path, data);
         }
@@ -192,22 +224,43 @@ impl GBlockEngine {
         let Ok(guard) = self.state.read() else {
             return false;
         };
+        if !guard.global_enabled {
+            return false;
+        }
 
-        if let Some(page_host) = extract_host(page_url)
+        if !guard.allowlist.is_empty()
+            && let Some(page_host) = extract_host(page_url)
             && host_matches_set(&page_host, &guard.allowlist)
         {
             return false;
         }
 
         let lower = request_url.to_lowercase();
-        if let Some(req_host) = extract_host(&lower)
-            && host_matches_set(&req_host, &guard.blocked_domains)
+        if let Some(req_host) = extract_host_slice(&lower)
+            && host_matches_set(req_host, &guard.blocked_domains)
         {
             return true;
         }
 
         guard.blocked_patterns.iter().any(|p| lower.contains(p))
     }
+}
+
+/// Zero-allocation host slice extractor for already-lowercased URLs.
+fn extract_host_slice(lower_url: &str) -> Option<&str> {
+    let rest = lower_url
+        .split_once("://")
+        .map(|(_, after)| after)
+        .unwrap_or(lower_url);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next()?.trim_start_matches('[')
+    } else {
+        host_port.split(':').next()?
+    };
+    let clean = host.trim();
+    (!clean.is_empty()).then_some(clean)
 }
 
 fn host_matches_set(host: &str, set: &HashSet<String>) -> bool {

@@ -1,3 +1,32 @@
+@import "tailwindcss";
+
+/* Tailwind v4 theme tokens mapped to live CSS variables (auto-updates for Light/Dark & Incognito). */
+@theme {
+  --color-bg-base: var(--bg-base);
+  --color-bg-strip: var(--bg-strip);
+  --color-bg-nav: var(--bg-nav);
+  --color-bg-tab: var(--bg-tab);
+  --color-bg-tab-hover: var(--bg-tab-hover);
+  --color-bg-input: var(--bg-input);
+  --color-bg-panel: var(--bg-panel);
+  --color-bg-hover: var(--bg-hover);
+  --color-border: var(--border);
+  --color-border-soft: var(--border-soft);
+  --color-border-input: var(--border-input);
+  --color-text: var(--text);
+  --color-text-strong: var(--text-strong);
+  --color-text-muted: var(--text-muted);
+  --color-text-icon: var(--text-icon);
+  --color-text-dim: var(--text-dim);
+  --color-accent: var(--accent);
+  --color-shield-on: var(--shield-on);
+  --color-shield-on-bg: var(--shield-on-bg);
+  --color-dl-bg: var(--dl-bg);
+  --color-dl-fg: var(--dl-fg);
+  --color-dl-done-bg: var(--dl-done-bg);
+  --color-dl-done-fg: var(--dl-done-fg);
+}
+
 :root {
   color-scheme: light dark;
   --bg-base: #111318;
@@ -81,16 +110,12 @@
   --shield-on-bg: rgba(192, 132, 252, 0.16);
 }
 
-* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
-}
-
-html,
-body,
-#root {
-  width: 100%;
-  height: 100%;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
 }
