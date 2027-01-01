@@ -2,7 +2,6 @@ import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from
 import type { Accessor, Setter } from "solid-js";
 import { FindBar } from "./components/FindBar";
 import { NavBar } from "./components/NavBar";
-import { Suggestions } from "./components/Suggestions";
 import { TabStrip } from "./components/TabStrip";
 import {
   postIpc,
@@ -74,6 +73,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   const [findMounted, setFindMounted] = createSignal(false);
   const [findMotion, setFindMotion] = createSignal<"open" | "closing">("open");
   const [displaySuggestions, setDisplaySuggestions] = createSignal<SuggestionItem[]>([]);
+  const [displayQuery, setDisplayQuery] = createSignal("");
   const [suggestionsMotion, setSuggestionsMotion] = createSignal<"open" | "closing">("open");
 
   const googleSearchUrl = (query: string) =>
@@ -145,6 +145,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
     clearTimeout(suggestCloseTimer);
     if (items.length > 0) {
       suggestCloseTimer = undefined;
+      setDisplayQuery(bridge.suggestQuery());
       setDisplaySuggestions(items);
       setSuggestionsMotion("open");
     } else if (displaySuggestions().length > 0) {
@@ -156,14 +157,39 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
     }
   });
 
-  // Automatically report exact toolbar height to Rust whenever overlays open/close.
-  // Each suggestion row is 38px + 2px gap; container padding is 8px.
+  // The toolbar height never grows for suggestions: they render in a separate
+  // floating WebView popup over the page (like G-Shield / media popups).
   createEffect(() => {
     let height = BASE_HEIGHT;
     if (findMounted()) height += FIND_HEIGHT;
-    const count = displaySuggestions().length;
-    if (count > 0) height += Math.min(count * 40 + 8, 248);
     postIpc({ type: "toolbar_height", height });
+  });
+
+  // Mirror the suggestion overlay state into the floating suggestions popup.
+  createEffect(() => {
+    const items = displaySuggestions();
+    const count = items.length;
+    if (count === 0) {
+      postIpc({
+        type: "suggestions_render",
+        items: [],
+        query: "",
+        selected_index: -1,
+        opening: false,
+        closing: false,
+        height: 0,
+      });
+      return;
+    }
+    postIpc({
+      type: "suggestions_render",
+      items,
+      query: displayQuery(),
+      selected_index: bridge.selectedSuggestion(),
+      opening: suggestionsMotion() === "open",
+      closing: suggestionsMotion() === "closing",
+      height: Math.min(count * 40 + 8, 248),
+    });
   });
 
   const closeAllPopups = () => {
@@ -245,6 +271,8 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   onMount(() => {
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("pointerdown", handlePointerDown);
+    window.__gbrowsePickSuggestion = (url) => navigateTo(url);
+    window.__gbrowseCloseSuggestions = () => bridge.closeSuggestions();
     // One-time handshake: Rust pushes state right after building the webview,
     // before this bundle executed. Ask it to re-sync everything (tabs, url,
     // loading, bookmark, nav, shield, now-playing, downloads, incognito).
@@ -254,6 +282,8 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   onCleanup(() => {
     window.removeEventListener("keydown", handleKeyDown);
     window.removeEventListener("pointerdown", handlePointerDown);
+    window.__gbrowsePickSuggestion = undefined;
+    window.__gbrowseCloseSuggestions = undefined;
     clearTimeout(suggestTimer);
     clearTimeout(findCloseTimer);
     clearTimeout(suggestCloseTimer);
@@ -432,29 +462,6 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
         </div>
       </Show>
 
-      <Show when={displaySuggestions().length > 0}>
-        <div
-          class="motion-expand"
-          classList={{
-            "motion-open": suggestionsMotion() === "open",
-            "motion-closing": suggestionsMotion() === "closing",
-          }}
-        >
-          <Suggestions
-            items={displaySuggestions()}
-            selectedIndex={bridge.selectedSuggestion()}
-            query={bridge.suggestQuery()}
-            onPick={navigateTo}
-            onHover={(index) => bridge.setSelectedSuggestion(index)}
-            onDelete={(item) => {
-              if (item.kind === "history") {
-                bridge.removeLocalSuggestion(item.url);
-                postIpc({ type: "remove_history", url: item.url });
-              }
-            }}
-          />
-        </div>
-      </Show>
     </div>
   );
 }

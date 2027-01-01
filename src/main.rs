@@ -46,6 +46,7 @@ const PERMISSION_POPUP_WIDTH: f64 = 384.0;
 const PERMISSION_POPUP_HEIGHT: f64 = 212.0;
 const SITE_MENU_POPUP_WIDTH: f64 = 368.0;
 const SITE_MENU_POPUP_HEIGHT: f64 = 380.0;
+const SUGGESTIONS_POPUP_MAX_HEIGHT: f64 = 248.0;
 /// Time the popup CLOSE animation takes before the WebView is hidden.
 /// Keep in sync with `--motion-popup-close` in motion.css.
 const POPUP_CLOSE_ANIM_MS: u64 = 150;
@@ -57,6 +58,17 @@ pub enum PopupKind {
     Island,
     SiteMenu,
     Permission,
+}
+
+fn suggestions_popup_rect(window_width: f64, toolbar_height: f64, height: f64) -> Rect {
+    Rect {
+        position: LogicalPosition::new(0.0, toolbar_height).into(),
+        size: LogicalSize::new(
+            window_width.max(1.0),
+            height.clamp(1.0, SUGGESTIONS_POPUP_MAX_HEIGHT),
+        )
+        .into(),
+    }
 }
 
 fn site_menu_popup_rect(window_width: f64, toolbar_height: f64, anchor_left: f64) -> Rect {
@@ -883,6 +895,33 @@ fn main() -> wry::Result<()> {
     let mut site_menu_anchor_left: f64 = 300.0;
     let mut pending_settings_section: Option<&'static str> = None;
 
+    // Floating address-bar suggestions overlay (anchored under the toolbar,
+    // layered over the webpage just like G-Shield / media popups).
+    let suggestions_popup_proxy = proxy.clone();
+    let suggestions_builder = tabs::with_system_theme(WebViewBuilder::new(), incognito);
+    let suggestions_builder = if incognito {
+        suggestions_builder.with_initialization_script("window.__gbrowseInitialIncognito = true;")
+    } else {
+        suggestions_builder
+    };
+    let suggestions_popup =
+        tabs::debug_port_builder(suggestions_builder, "GBROWSE_SHELL_DEBUG_PORT")
+            .with_html(include_str!("../ui/dist/suggestions.html"))
+            .with_bounds(suggestions_popup_rect(
+                initial_size.width,
+                current_toolbar_height,
+                40.0,
+            ))
+            .with_ipc_handler(move |req| {
+                let _ = suggestions_popup_proxy
+                    .send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+            })
+            .build_as_child(&window)?;
+    let _ = suggestions_popup.set_visible(false);
+    let mut suggestions_popup_open = false;
+    let mut suggestions_popup_height: f64 = 40.0;
+    let mut last_suggestions_payload: Option<String> = None;
+
     // Floating media controls popup overlay
     let island_popup_proxy = proxy.clone();
     let island_popup = tabs::debug_port_builder(
@@ -1173,6 +1212,17 @@ fn main() -> wry::Result<()> {
             }};
         }
 
+        macro_rules! hide_suggestions_popup {
+            () => {{
+                suggestions_popup_open = false;
+                last_suggestions_payload = None;
+                let _ = suggestions_popup.set_visible(false);
+                let _ = toolbar.evaluate_script(
+                    "window.__gbrowseCloseSuggestions && window.__gbrowseCloseSuggestions();",
+                );
+            }};
+        }
+
         macro_rules! hide_gshield_popup {
             () => {{
                 if gshield_popup_open {
@@ -1304,6 +1354,7 @@ fn main() -> wry::Result<()> {
             ($idx:expr, save: $save:expr, focus_url: $focus:expr) => {{
                 let idx = $idx;
                 hide_site_menu!();
+                hide_suggestions_popup!();
                 let bounds = if is_fullscreen {
                     let phys = window.inner_size();
                     Rect {
@@ -1727,6 +1778,14 @@ fn main() -> wry::Result<()> {
                         ));
                         tabs::bring_to_front(&site_menu_popup);
                     }
+                    if suggestions_popup_open {
+                        let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
+                            logical.width,
+                            current_toolbar_height,
+                            suggestions_popup_height,
+                        ));
+                        tabs::bring_to_front(&suggestions_popup);
+                    }
                 }
                 if let Some(sp) = &splash {
                     let _ = sp.set_bounds(Rect {
@@ -1761,6 +1820,7 @@ fn main() -> wry::Result<()> {
                     Some("navigate") => {
                         if let Some(raw) = value.get("url").and_then(Value::as_str) {
                             hide_site_menu!();
+                            hide_suggestions_popup!();
                             let target = normalize_url(raw, &home_url, &settings_url);
                             if let Some(id) = manager.active_tab().map(|t| t.id) {
                                 permission_broker.deny_tab(id);
@@ -1840,6 +1900,93 @@ fn main() -> wry::Result<()> {
                                         proxy.send_event(UserEvent::WebSuggestions { query: q, items });
                                 }
                             });
+                        }
+                    }
+                    Some("suggestions_render") => {
+                        let items_val = value.get("items").cloned().unwrap_or_else(|| json!([]));
+                        let items_empty = !items_val
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty());
+                        let closing = value
+                            .get("closing")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let payload = json!({
+                            "items": items_val,
+                            "query": value.get("query").and_then(Value::as_str).unwrap_or(""),
+                            "selected_index": value
+                                .get("selected_index")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(-1),
+                            "opening": value.get("opening").and_then(Value::as_bool).unwrap_or(false),
+                            "closing": closing,
+                        });
+                        if let Ok(encoded) = serde_json::to_string(&payload) {
+                            last_suggestions_payload = Some(encoded.clone());
+                            // A closing frame only animates if this popup was
+                            // already open; forced hides stay hidden even if the
+                            // toolbar's deferred close frame arrives afterwards.
+                            if items_empty || (closing && !suggestions_popup_open) {
+                                suggestions_popup_open = false;
+                                let _ = suggestions_popup.set_visible(false);
+                            } else {
+                                let _ = suggestions_popup.evaluate_script(&format!(
+                                    "window.__gbrowseSetSuggestionsView && window.__gbrowseSetSuggestionsView({encoded});"
+                                ));
+                                suggestions_popup_height = value
+                                    .get("height")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(40.0)
+                                    .clamp(1.0, SUGGESTIONS_POPUP_MAX_HEIGHT);
+                                let sz = window_logical();
+                                let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
+                                    sz.width,
+                                    current_toolbar_height,
+                                    suggestions_popup_height,
+                                ));
+                                if !suggestions_popup_open {
+                                    suggestions_popup_open = true;
+                                    let _ = suggestions_popup.set_visible(true);
+                                }
+                                tabs::bring_to_front(&suggestions_popup);
+                            }
+                        }
+                    }
+                    Some("request_suggestions_view") => {
+                        if let Some(encoded) = &last_suggestions_payload {
+                            let _ = suggestions_popup.evaluate_script(&format!(
+                                "window.__gbrowseSetSuggestionsView && window.__gbrowseSetSuggestionsView({encoded});"
+                            ));
+                        }
+                    }
+                    Some("suggestions_pick") => {
+                        if let Some(url) = value.get("url").and_then(Value::as_str)
+                            && (url.starts_with("http://") || url.starts_with("https://"))
+                            && let Ok(url_json) = serde_json::to_string(url)
+                        {
+                            suggestions_popup_open = false;
+                            let _ = suggestions_popup.set_visible(false);
+                            let _ = toolbar.evaluate_script(&format!(
+                                "window.__gbrowsePickSuggestion && window.__gbrowsePickSuggestion({url_json});"
+                            ));
+                        }
+                    }
+                    Some("suggestions_hover") => {
+                        if let Some(index) = value.get("index").and_then(Value::as_i64) {
+                            let _ = toolbar.evaluate_script(&format!(
+                                "window.__gbrowseSetSuggestionHover && window.__gbrowseSetSuggestionHover({index});"
+                            ));
+                        }
+                    }
+                    Some("suggestions_delete") => {
+                        if let Some(url) = value.get("url").and_then(Value::as_str) {
+                            storage.remove_history_entry(url);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                            if let Ok(url_json) = serde_json::to_string(url) {
+                                let _ = toolbar.evaluate_script(&format!(
+                                    "window.__gbrowseRemoveSuggestion && window.__gbrowseRemoveSuggestion({url_json});"
+                                ));
+                            }
                         }
                     }
                     Some("find") => {
@@ -2502,6 +2649,15 @@ fn main() -> wry::Result<()> {
                                 permission_popup_open,
                                 site_menu_popup_open,
                             );
+                            if suggestions_popup_open {
+                                let sz = window_logical();
+                                let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
+                                    sz.width,
+                                    current_toolbar_height,
+                                    suggestions_popup_height,
+                                ));
+                                tabs::bring_to_front(&suggestions_popup);
+                            }
                         }
                     }
                     Some("win_minimize") => {
@@ -2885,6 +3041,7 @@ fn main() -> wry::Result<()> {
                         &mut island_popup_open,
                         &mut site_menu_popup_open,
                     );
+                    hide_suggestions_popup!();
                     let _ = toolbar.set_visible(false);
                     window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     let phys = window.inner_size();
@@ -2941,6 +3098,7 @@ fn main() -> wry::Result<()> {
                 hide_downloads_popup!();
                 hide_island_popup!();
                 hide_site_menu!();
+                hide_suggestions_popup!();
             }
 
             Event::UserEvent(UserEvent::PopupHide { kind, token }) => match kind {

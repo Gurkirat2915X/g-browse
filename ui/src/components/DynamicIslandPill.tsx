@@ -22,12 +22,12 @@ export function DynamicIslandPill(props: DynamicIslandPillProps) {
     <button
       type="button"
       data-popup-toggle="true"
-      class="motion-pop-in motion-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border pr-2.5 pl-1 text-white shadow-sm"
+      class="motion-pop-in inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border pr-2 pl-[3px] text-white shadow-sm"
       style={{
-        "border-color": "rgba(var(--np-accent-rgb, 139, 92, 246), 0.55)",
+        "border-color": "rgba(var(--np-accent-rgb, 139, 92, 246), 0.45)",
         background:
-          "linear-gradient(135deg, rgba(var(--np-accent-rgb, 139, 92, 246), 0.3), rgba(9, 9, 11, 0.96))",
-        "box-shadow": "0 2px 10px rgba(var(--np-accent-rgb, 139, 92, 246), 0.25)",
+          "linear-gradient(135deg, rgba(var(--np-accent-rgb, 139, 92, 246), 0.28), rgba(9, 9, 11, 0.96))",
+        "box-shadow": "0 1px 4px rgba(var(--np-accent-rgb, 139, 92, 246), 0.2)",
       }}
       title={
         props.nowPlaying.is_playing
@@ -56,13 +56,13 @@ export function DynamicIslandPill(props: DynamicIslandPillProps) {
       </Show>
 
       <span
-        class="flex h-3.5 items-center gap-[3px]"
+        class="flex h-3 items-center gap-[3px]"
         aria-hidden="true"
         data-pill-waveform={PILL_BAND_INDICES.length}
       >
         {PILL_BAND_INDICES.map((bandIdx) => (
           <span
-            class="h-3 w-[2px] origin-center rounded-full transition-transform duration-75 ease-out"
+            class="h-2.5 w-[1.5px] origin-center rounded-full transition-transform duration-75 ease-out"
             style={{
               transform: `scaleY(${barScale(bandIdx).toFixed(3)})`,
               background: "rgb(var(--np-accent-rgb, 139, 92, 246))",

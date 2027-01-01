@@ -61,19 +61,19 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
           when={props.data.artwork}
           fallback={
             <div
-              class="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl text-white/90 shadow-lg"
+              class="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl text-white/90 shadow-lg"
               style={{
                 background: "rgba(var(--np-accent-rgb, 139, 92, 246), 0.24)",
               }}
             >
-              <Music size={22} stroke-width={2} />
+              <Music size={24} stroke-width={2} />
             </div>
           }
         >
           <img
             src={props.data.artwork}
             alt=""
-            class="h-14 w-14 shrink-0 rounded-xl object-cover shadow-lg"
+            class="h-16 w-16 shrink-0 rounded-xl object-cover shadow-lg"
             style={{
               "box-shadow":
                 "0 6px 20px rgba(var(--np-accent-rgb, 139, 92, 246), 0.45), 0 0 0 1px rgba(255, 255, 255, 0.14)",
@@ -97,7 +97,7 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
         >
           {Array.from({ length: MENU_BAND_COUNT }, (_, i) => (
             <span
-              class="h-4 w-[2px] origin-center rounded-full transition-transform duration-75 ease-out"
+              class="h-4 w-[1.5px] origin-center rounded-full transition-transform duration-75 ease-out"
               data-waveform-bar="true"
               style={{
                 transform: `scaleY(${barScale(i).toFixed(3)})`,

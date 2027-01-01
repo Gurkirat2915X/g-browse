@@ -289,6 +289,14 @@ window.__gbrowseSetWebSuggestions = (payload) => {
   });
 };
 
+window.__gbrowseSetSuggestionHover = (index) => {
+  if (typeof index === "number") setSelectedSuggestion(index);
+};
+
+window.__gbrowseRemoveSuggestion = (url) => {
+  if (typeof url === "string") removeLocalSuggestion(url);
+};
+
 window.__gbrowseSetActiveDownloads = (count) => {
   setActiveDownloads(count || 0);
 };

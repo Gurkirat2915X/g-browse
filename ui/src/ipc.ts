@@ -51,6 +51,14 @@ export interface WebSuggestionsPayload {
   items: string[];
 }
 
+export interface SuggestionsViewPayload {
+  items: SuggestionItem[];
+  query: string;
+  selected_index: number;
+  opening: boolean;
+  closing: boolean;
+}
+
 export interface DownloadItem {
   id: number;
   filename: string;
@@ -276,6 +284,19 @@ export type OutboundMessage =
   | { type: "request_whats_new" }
   | { type: "whats_new_seen" }
   | { type: "suggest"; query: string }
+  | {
+      type: "suggestions_render";
+      items: SuggestionItem[];
+      query: string;
+      selected_index: number;
+      opening: boolean;
+      closing: boolean;
+      height: number;
+    }
+  | { type: "request_suggestions_view" }
+  | { type: "suggestions_pick"; url: string }
+  | { type: "suggestions_hover"; index: number }
+  | { type: "suggestions_delete"; url: string; kind: string }
   | { type: "find"; query: string; backwards: boolean }
   | { type: "toolbar_height"; height: number }
   | { type: "win_minimize" }
@@ -313,6 +334,11 @@ declare global {
     __gbrowseOpenFind?: () => void;
     __gbrowseSetSuggestions?: (items: SuggestionItem[], query?: string) => void;
     __gbrowseSetWebSuggestions?: (payload: WebSuggestionsPayload) => void;
+    __gbrowseSetSuggestionsView?: (payload: SuggestionsViewPayload) => void;
+    __gbrowseSetSuggestionHover?: (index: number) => void;
+    __gbrowsePickSuggestion?: (url: string) => void;
+    __gbrowseRemoveSuggestion?: (url: string) => void;
+    __gbrowseCloseSuggestions?: () => void;
     __gbrowseSetDownloads?: (payload: DownloadsPayload) => void;
     __gbrowseSetActiveDownloads?: (count: number) => void;
     __gshieldUpdate?: (
