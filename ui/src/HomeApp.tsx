@@ -1,6 +1,7 @@
 import { For, Show, createSignal, onMount } from "solid-js";
-import { Search, VenetianMask } from "lucide-solid";
+import { Search, Shield, VenetianMask } from "lucide-solid";
 import { Logo } from "./components/Logo";
+import { activeSearchEngine, formatSearchUrl } from "./searchEngine";
 
 const SHORTCUTS = [
   { label: "YouTube", url: "https://www.youtube.com" },
@@ -32,22 +33,20 @@ export function HomeApp() {
   });
 
   const handleSubmit = (e: SubmitEvent) => {
+    e.preventDefault();
     const value = query().trim();
-    if (!value) {
-      e.preventDefault();
-      return;
-    }
+    if (!value) return;
     if (value.startsWith("http://") || value.startsWith("https://")) {
-      e.preventDefault();
       window.location.href = value;
     } else if (
       !value.includes(" ") &&
       (value.includes(".") || value.startsWith("localhost") || value.startsWith("127.0.0.1"))
     ) {
-      e.preventDefault();
       const scheme =
         value.startsWith("localhost") || value.startsWith("127.0.0.1") ? "http" : "https";
       window.location.href = `${scheme}://${value}`;
+    } else {
+      window.location.href = formatSearchUrl(activeSearchEngine(), value);
     }
   };
 
@@ -70,13 +69,16 @@ export function HomeApp() {
               <VenetianMask size={34} stroke-width={1.9} />
             </span>
           </Show>
-          <div class="flex flex-col gap-0.5">
+          <div class="flex flex-col items-start gap-1.5">
             <span class="home-wordmark pb-1 text-[40px] font-bold leading-[1.25] tracking-tight">
               {incognito() ? "G-browse Incognito" : "G-browse"}
             </span>
-            <span class="text-[13px] tracking-[0.02em] text-[var(--home-sub)]">
+            <span
+              class="inline-flex items-center gap-1.5 self-start rounded-full border border-[var(--chip-border)] bg-[var(--chip-bg)] px-3 py-1 text-[12px] font-medium tracking-[0.01em] text-[var(--chip-text)] shadow-sm backdrop-blur-md"
+              data-home-subtitle-pill="true"
+            >
               {incognito()
-                ? "Private browsing — no history or cookies saved."
+                ? "Private browsing - no history or cookies saved."
                 : "Fast. Minimal. Yours."}
             </span>
           </div>
@@ -84,7 +86,7 @@ export function HomeApp() {
 
         <form
           class="home-search flex h-[54px] w-full items-center gap-2.5 rounded-full border border-[var(--search-border)] bg-[var(--search-bg)] pr-2.5 pl-5 shadow-[var(--search-shadow)] focus-within:border-accent focus-within:bg-[var(--search-bg-focus)] focus-within:ring-3 focus-within:ring-accent/20"
-          action="https://www.google.com/search"
+          action={activeSearchEngine().search_url.replace(/%s/g, "")}
           method="get"
           onSubmit={handleSubmit}
         >
@@ -97,7 +99,7 @@ export function HomeApp() {
             type="text"
             value={query()}
             onInput={(e) => setQuery(e.currentTarget.value)}
-            placeholder="Search Google or type a URL"
+            placeholder={`Search ${activeSearchEngine().name} or type a URL`}
             autocomplete="off"
             spellcheck={false}
             autofocus
@@ -123,10 +125,20 @@ export function HomeApp() {
           </For>
         </div>
 
-        <div class="text-xs text-[var(--powered)] select-none">
-          {incognito()
-            ? "Protected by G-Shield · Powered by Google Search"
-            : "Powered by Google Search"}
+        <div
+          class="flex flex-wrap items-center justify-center gap-2 select-none"
+          data-home-footer-pills="true"
+        >
+          <Show when={incognito()}>
+            <span class="inline-flex items-center gap-1.5 rounded-full border border-[var(--chip-border)] bg-[var(--chip-bg)] px-3 py-1 text-[11px] font-medium text-[var(--chip-text)] shadow-sm backdrop-blur-md">
+              <Shield size={12} stroke-width={2} class="shrink-0 text-shield-on" />
+              Protected by G-Shield
+            </span>
+          </Show>
+          <span class="inline-flex items-center gap-1 rounded-full border border-[var(--chip-border)] bg-[var(--chip-bg)] px-3 py-1 text-[11px] font-medium text-[var(--chip-text)] shadow-sm backdrop-blur-md">
+            Search with
+            <strong class="font-semibold text-text-strong">{activeSearchEngine().name}</strong>
+          </span>
         </div>
       </main>
     </div>

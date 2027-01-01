@@ -1,3 +1,4 @@
+﻿import "./theme";
 import { Show, createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { PermissionPrompt, type PermissionChoice } from "./components/PermissionPrompt";

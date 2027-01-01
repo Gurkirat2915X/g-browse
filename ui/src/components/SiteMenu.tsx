@@ -10,6 +10,7 @@ interface SiteMenuProps {
   onReset: (origin: string) => void;
   onManage: () => void;
   onClose: () => void;
+  onToggleFingerprint: (origin: string, protectedOn: boolean) => void;
 }
 
 export function SiteMenu(props: SiteMenuProps) {
@@ -73,6 +74,43 @@ export function SiteMenu(props: SiteMenuProps) {
           onClick={props.onClose}
         >
           <X size={15} stroke-width={2} />
+        </button>
+      </div>
+
+      <div
+        class="flex items-center gap-2.5 border-b border-border-soft px-3.5 py-2.5"
+        data-site-fingerprint-row="true"
+      >
+        <div class="min-w-0 flex-1">
+          <div class="text-[12px] font-semibold text-text-strong">Fingerprint protection</div>
+          <div class="truncate text-[10.5px] text-text-muted">
+            {!props.data.fingerprint_enabled
+              ? "Off globally in Settings"
+              : props.data.fingerprint_protected
+                ? `Protected (${props.data.fingerprint_mode === "strict" ? "Strict" : "Standard"})`
+                : "Allowed for this site"}
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={props.data.fingerprint_protected ? "true" : "false"}
+          aria-label="Fingerprint protection for this site"
+          title={
+            props.data.fingerprint_enabled
+              ? "Toggle fingerprint protection for this site"
+              : "Enable fingerprint protection in Settings > Privacy first"
+          }
+          disabled={!props.data.fingerprint_enabled}
+          class="site-switch motion-press relative h-5 w-9 shrink-0 cursor-pointer rounded-full border-none p-0 disabled:cursor-default disabled:opacity-45"
+          onClick={() =>
+            props.onToggleFingerprint(
+              props.data.origin,
+              !(props.data.fingerprint_protected ?? true)
+            )
+          }
+        >
+          <span class="motion-switch-knob absolute top-[2px] left-[2px] h-4 w-4 rounded-full bg-white shadow-sm" />
         </button>
       </div>
 

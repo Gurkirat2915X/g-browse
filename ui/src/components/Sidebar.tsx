@@ -1,5 +1,5 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
-import { Globe, Plus, Settings, VenetianMask, Volume2, VolumeX, X } from "lucide-solid";
+import { Globe, Plus, Search, Settings, VenetianMask, Volume2, VolumeX, X } from "lucide-solid";
 import type { TabRecord } from "../ipc";
 import { postIpc } from "../ipc";
 
@@ -144,7 +144,11 @@ export function Sidebar(props: SidebarProps) {
       onMouseLeave={() => postIpc({ type: "sidebar_hover", hovered: false })}
     >
       <div
-        class="flex h-10 shrink-0 items-center gap-2 border-b border-border-soft pr-2 pl-3"
+        class="flex h-10 shrink-0 items-center border-b border-border-soft"
+        classList={{
+          "gap-1 px-1.5": collapsed(),
+          "gap-2 pr-2 pl-3": !collapsed(),
+        }}
         onMouseDown={(e) => {
           if (e.button === 0 && e.target === e.currentTarget) props.onDragStart();
         }}
@@ -154,7 +158,8 @@ export function Sidebar(props: SidebarProps) {
       >
         <button
           type="button"
-          class="motion-press inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
+          class="motion-press inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
+          classList={{ "h-5 w-5": collapsed(), "h-7 w-7": !collapsed() }}
           title="New Tab (Ctrl+T)"
           aria-label="New tab"
           onClick={props.onNewTab}
@@ -162,14 +167,25 @@ export function Sidebar(props: SidebarProps) {
           <Plus size={16} stroke-width={2} />
         </button>
         <span
-          class="sidebar-reveal flex min-w-0 items-center gap-1.5 truncate text-[11px] font-semibold tracking-wide text-text-dim uppercase"
-          classList={{ "sidebar-label-hidden": collapsed() }}
+          class="sidebar-reveal flex min-w-0 flex-1 items-center gap-1.5 truncate text-[11px] font-semibold tracking-wide text-text-dim uppercase"
+          classList={{ "sidebar-label-hidden": collapsed(), hidden: collapsed() }}
         >
           <Show when={props.incognito}>
             <VenetianMask size={13} stroke-width={2} class="shrink-0 text-text-muted" />
           </Show>
           Tabs
         </span>
+        <button
+          type="button"
+          data-sidebar-tab-search="true"
+          class="motion-press inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
+          classList={{ "h-5 w-5": collapsed(), "h-7 w-7": !collapsed() }}
+          title="Search tabs & recently closed (Ctrl+Shift+A)"
+          aria-label="Search tabs and recently closed"
+          onClick={() => postIpc({ type: "open_tab_search" })}
+        >
+          <Search size={15} stroke-width={2} />
+        </button>
       </div>
 
       <div

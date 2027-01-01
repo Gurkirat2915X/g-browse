@@ -1,3 +1,4 @@
+﻿import "./theme";
 import { Show, createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { Suggestions } from "./components/Suggestions";
@@ -40,6 +41,7 @@ function SuggestionsPopupApp() {
           items={view().items}
           selectedIndex={view().selected_index}
           query={view().query}
+          engineName={view().engine_name}
           onPick={(url) => postIpc({ type: "suggestions_pick", url })}
           onHover={(index) => postIpc({ type: "suggestions_hover", index })}
           onDelete={(item) =>

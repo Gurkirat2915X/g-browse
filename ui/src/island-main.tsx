@@ -1,3 +1,4 @@
+﻿import "./theme";
 import { createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { DynamicIslandMenu } from "./components/DynamicIslandMenu";

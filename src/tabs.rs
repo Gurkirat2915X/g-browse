@@ -8,9 +8,11 @@ use serde_json::{Value, json};
 use tao::window::Window;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
+use crate::appearance;
 use crate::gshield::{GShieldEngine, extract_host};
 use crate::permissions::{PermissionBroker, PermissionMap};
-use crate::storage::SavedTab;
+use crate::privacy_shield::{self, FingerprintMode};
+use crate::storage::{ClosedTab, SavedTab};
 use crate::{UserEvent, content_rect};
 
 /// Opt-in WebView2 remote debugging port for an environment, driven by an
@@ -20,7 +22,10 @@ pub fn debug_port_builder<'a>(builder: WebViewBuilder<'a>, env_var: &str) -> Web
     {
         use wry::WebViewBuilderExtWindows;
         if let Ok(port) = std::env::var(env_var) {
-            return builder.with_additional_browser_args(format!("--remote-debugging-port={port}"));
+            return builder.with_additional_browser_args(format!(
+                "--remote-debugging-port={port} {}",
+                browser_args()
+            ));
         }
     }
     let _ = env_var;
@@ -52,6 +57,181 @@ const SHORTCUT_SCRIPT_TEMPLATE: &str = r#"
     sendMsg({ type: "page_click", token: IPC_TOKEN });
   }, { capture: true, passive: true });
 
+  // ---- Context menu support -------------------------------------------
+  window.__gbrowseCtxTarget = null;
+  window.__gbrowseCtxRange = null;
+  const isEditableEl = (el) => {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA") return !el.disabled && !el.readOnly;
+    if (tag === "INPUT") {
+      const t = (el.type || "text").toLowerCase();
+      const nonText = ["button","checkbox","radio","submit","reset","file","image","range","color","hidden"];
+      return !nonText.includes(t) && !el.disabled && !el.readOnly;
+    }
+    return !!el.isContentEditable && el.getAttribute("aria-disabled") !== "true";
+  };
+  const selectedTextOf = (el) => {
+    try {
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
+        if (typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+          return el.value.slice(el.selectionStart, el.selectionEnd);
+        }
+      }
+    } catch (_) {}
+    try { return String(window.getSelection() || ""); } catch (_) { return ""; }
+  };
+  document.addEventListener("contextmenu", (e) => {
+    if (!e.isTrusted) return;
+    const target = e.target instanceof Element ? e.target : null;
+    const anchor = target && target.closest ? target.closest("a[href]") : null;
+    const image = target && target.closest ? target.closest("img") : null;
+    const editable = target && target.closest
+      ? target.closest('input, textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')
+      : null;
+    const editableOk = isEditableEl(editable) ? editable : null;
+    let selection = "";
+    try {
+      if (editableOk && (editableOk.tagName === "INPUT" || editableOk.tagName === "TEXTAREA")) {
+        selection = selectedTextOf(editableOk);
+      } else {
+        selection = String(window.getSelection() || "");
+      }
+    } catch (_) {}
+    window.__gbrowseCtxTarget = editableOk || target;
+    window.__gbrowseCtxEditable = editableOk;
+    window.__gbrowseCtxRange = null;
+    try {
+      const sel = window.getSelection();
+      if (editable && editable.isContentEditable && sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (editable.contains(range.commonAncestorContainer)) {
+          window.__gbrowseCtxRange = range.cloneRange();
+        }
+      }
+    } catch (_) {}
+    const linkUrl = anchor && anchor.href && /^https?:/i.test(anchor.href) ? anchor.href : "";
+    const imageUrl = image ? (image.currentSrc || image.src || "") : "";
+    const x = Math.max(0, Math.min(e.clientX || 0, window.innerWidth || 0));
+    const y = Math.max(0, Math.min(e.clientY || 0, window.innerHeight || 0));
+    e.preventDefault();
+    e.stopPropagation();
+    sendMsg({
+      type: "context_menu",
+      token: IPC_TOKEN,
+      x,
+      y,
+      selection_text: selection.slice(0, 500),
+      link_url: linkUrl.slice(0, 2048),
+      image_url: imageUrl.slice(0, 2048),
+      is_editable: !!editableOk,
+      has_selection: selection.length > 0,
+    });
+  }, true);
+
+  const dispatchInput = (el, text, inputType) => {
+    try {
+      el.dispatchEvent(new InputEvent("input", {
+        bubbles: true,
+        cancelable: false,
+        inputType: inputType || "insertText",
+        data: text == null ? null : text,
+      }));
+    } catch (_) {
+      try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
+    }
+  };
+  window.__gbrowseCtxInsert = (text) => {
+    const el = window.__gbrowseCtxEditable || window.__gbrowseCtxTarget;
+    if (!el || typeof text !== "string") return false;
+    try {
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+        el.focus();
+        const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
+        const end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
+        if (typeof el.setRangeText === "function") {
+          el.setRangeText(text, start, end, "end");
+        } else {
+          el.value = el.value.slice(0, start) + text + el.value.slice(end);
+        }
+        dispatchInput(el, text, "insertText");
+        return true;
+      }
+      if (el.isContentEditable) {
+        el.focus();
+        const sel = window.getSelection();
+        if (sel && window.__gbrowseCtxRange) {
+          sel.removeAllRanges();
+          sel.addRange(window.__gbrowseCtxRange);
+        }
+        const ok = document.execCommand && document.execCommand("insertText", false, text);
+        if (!ok && sel) {
+          const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+          if (range) {
+            range.deleteContents();
+            range.insertNode(document.createTextNode(text));
+            range.collapse(false);
+          }
+        }
+        dispatchInput(el, text, "insertText");
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+  window.__gbrowseCtxDelete = () => {
+    const el = window.__gbrowseCtxEditable || window.__gbrowseCtxTarget;
+    if (!el) return false;
+    try {
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+        el.focus();
+        const start = typeof el.selectionStart === "number" ? el.selectionStart : 0;
+        const end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
+        if (end > start) {
+          if (typeof el.setRangeText === "function") el.setRangeText("", start, end, "end");
+          else el.value = el.value.slice(0, start) + el.value.slice(end);
+          dispatchInput(el, null, "deleteContentBackward");
+        }
+        return true;
+      }
+      if (el.isContentEditable) {
+        el.focus();
+        const sel = window.getSelection();
+        if (sel && window.__gbrowseCtxRange) {
+          sel.removeAllRanges();
+          sel.addRange(window.__gbrowseCtxRange);
+        }
+        if (!(document.execCommand && document.execCommand("delete", false))) {
+          if (sel && sel.rangeCount > 0) sel.getRangeAt(0).deleteContents();
+        }
+        dispatchInput(el, null, "deleteContentBackward");
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+  window.__gbrowseCtxSelectAll = () => {
+    const el = window.__gbrowseCtxEditable || window.__gbrowseCtxTarget;
+    if (!el) return false;
+    try {
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+        el.focus();
+        el.select();
+        return true;
+      }
+      if (el.isContentEditable) {
+        el.focus();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+
   window.addEventListener("keydown", (e) => {
     // Ignore synthetic (page-generated) key events so web content can never
     // fake shortcuts; only real user keypresses drive host actions.
@@ -75,6 +255,8 @@ const SHORTCUT_SCRIPT_TEMPLATE: &str = r#"
       if (key === "t") { e.preventDefault(); send("reopen_tab"); }
       else if (key === "n") { e.preventDefault(); send("open_incognito"); }
       else if (key === "tab") { e.preventDefault(); send("prev_tab"); }
+      else if (key === "a") { e.preventDefault(); send("open_tab_search"); }
+      else if (key === "delete") { e.preventDefault(); send("open_clear_data"); }
     } else if (e.altKey && !ctrl) {
       if (e.key === "ArrowLeft") { e.preventDefault(); send("back"); }
       else if (e.key === "ArrowRight") { e.preventDefault(); send("forward"); }
@@ -412,52 +594,22 @@ pub struct Tab {
     pub webview: Option<WebView>,
 }
 
-#[cfg(target_os = "windows")]
-fn detect_windows_theme() -> wry::Theme {
-    use std::os::windows::process::CommandExt;
-    use std::sync::OnceLock;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    static CACHED_THEME: OnceLock<wry::Theme> = OnceLock::new();
-    *CACHED_THEME.get_or_init(|| {
-        let output = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                "/v",
-                "AppsUseLightTheme",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.contains("0x0") {
-                return wry::Theme::Dark;
-            }
-            if text.contains("0x1") {
-                return wry::Theme::Light;
-            }
-        }
-        wry::Theme::Auto
-    })
+pub fn theme_bg_rgb(_incognito: bool) -> (u8, u8, u8) {
+    appearance::bg_rgb(appearance::active_theme())
 }
 
-pub fn theme_bg_rgb(incognito: bool) -> (u8, u8, u8) {
-    if incognito {
-        return (22, 16, 36); // #161024 deep purple
-    }
+pub fn apply_webview_theme(wv: &WebView, state: appearance::ThemeState) {
     #[cfg(target_os = "windows")]
     {
-        match detect_windows_theme() {
-            wry::Theme::Light => (244, 246, 249), // #f4f6f9
-            _ => (17, 19, 24),                    // #111318
-        }
+        use wry::WebViewExtWindows;
+        let theme = if appearance::resolve_dark(state.mode) {
+            wry::Theme::Dark
+        } else {
+            wry::Theme::Light
+        };
+        let _ = wv.set_theme(theme);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        (17, 19, 24)
-    }
+    let _ = wv.evaluate_script(&appearance::update_script(state));
 }
 
 /// Paints the native Win32 parent window background with the active browser theme color
@@ -483,24 +635,55 @@ pub fn apply_window_bg_brush(window: &Window, incognito: bool) {
 #[cfg(not(target_os = "windows"))]
 pub fn apply_window_bg_brush(_window: &Window, _incognito: bool) {}
 
+pub fn browser_args() -> String {
+    let mut args = format!(
+        "--disable-features={} --enable-gpu-rasterization --enable-zero-copy {}",
+        privacy_shield::disabled_features(),
+        privacy_shield::browser_args()
+    );
+    let dns_args = crate::dns::active_browser_args();
+    if !dns_args.is_empty() {
+        args.push(' ');
+        args.push_str(&dns_args);
+    }
+    args
+}
+
+pub fn generic_user_agent() -> Option<String> {
+    privacy_shield::generic_user_agent()
+}
+
 pub fn with_system_theme<'a>(builder: WebViewBuilder<'a>, incognito: bool) -> WebViewBuilder<'a> {
-    let (r, g, b) = theme_bg_rgb(incognito);
+    let state = appearance::active_theme();
+    let (r, g, b) = appearance::bg_rgb(state);
+    let builder = builder
+        .with_initialization_script(appearance::init_script(state))
+        .with_initialization_script(crate::search::init_script());
+    let builder = if incognito {
+        builder.with_initialization_script("window.__gbrowseInitialIncognito = true;")
+    } else {
+        builder
+    };
+    let builder = if let Some(ua) = generic_user_agent() {
+        builder.with_user_agent(ua)
+    } else {
+        builder
+    };
     #[cfg(target_os = "windows")]
     {
         use wry::WebViewBuilderExtWindows;
-        let theme = if incognito {
+        let dark = appearance::resolve_dark(state.mode);
+        let theme = if dark {
             wry::Theme::Dark
         } else {
-            detect_windows_theme()
+            wry::Theme::Light
         };
         // Disable WebView2's built-in SMTC so G-browse owns the Windows "Now Playing" card.
         builder
             .with_theme(theme)
             .with_background_color((r, g, b, 255))
             .with_incognito(incognito)
-            .with_additional_browser_args(
-                "--disable-features=HardwareMediaKeyHandling --enable-gpu-rasterization --enable-zero-copy",
-            )
+            .with_additional_browser_args(browser_args())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -714,6 +897,8 @@ fn is_page_shortcut(cmd: &str) -> bool {
         "next_tab",
         "prev_tab",
         "reopen_tab",
+        "open_tab_search",
+        "open_clear_data",
         "open_incognito",
         "zoom_in",
         "zoom_out",
@@ -746,7 +931,7 @@ pub struct TabManager {
     next_id: u64,
     pub tabs: Vec<Tab>,
     pub active_index: usize,
-    pub closed_tabs: Vec<SavedTab>,
+    pub closed_tabs: Vec<ClosedTab>,
 }
 
 impl TabManager {
@@ -757,6 +942,71 @@ impl TabManager {
             active_index: 0,
             closed_tabs: Vec::new(),
         }
+    }
+
+    /// Restores the closed-tab entry at `stack_index` (oldest first) at its
+    /// original position when valid, otherwise appends it. Returns the new
+    /// tab index.
+    pub fn restore_closed(&mut self, stack_index: usize) -> Option<usize> {
+        if stack_index >= self.closed_tabs.len() {
+            return None;
+        }
+        let entry = self.closed_tabs.remove(stack_index);
+        let active_id = self.active_tab().map(|t| t.id);
+        let insert_at = entry.original_index.min(self.tabs.len());
+        let id = self.next_id;
+        self.next_id += 1;
+        let shared_url = Arc::new(Mutex::new(entry.url.clone()));
+        self.tabs.insert(
+            insert_at,
+            Tab {
+                id,
+                ipc_token: new_ipc_token(),
+                url: entry.url,
+                title: entry.title,
+                is_loading: false,
+                is_playing_audio: false,
+                has_media: false,
+                media_ended: false,
+                is_muted: false,
+                can_go_back: false,
+                can_go_forward: false,
+                zoom: 1.0,
+                last_active: Instant::now(),
+                media_title: String::new(),
+                media_artist: String::new(),
+                media_artwork: String::new(),
+                blocked_count: 0,
+                shared_url,
+                webview: None,
+            },
+        );
+        if let Some(aid) = active_id
+            && let Some(idx) = self.find_index_by_id(aid)
+        {
+            self.active_index = idx;
+        }
+        Some(insert_at)
+    }
+
+    pub fn closed_tabs_json(&self) -> Value {
+        let items: Vec<Value> = self
+            .closed_tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(stack_index, t)| {
+                json!({
+                    "url": t.url,
+                    "title": t.title,
+                    "favicon": favicon_for(&t.url),
+                    "original_index": t.original_index,
+                    "closed_at": t.closed_at,
+                    "stack_index": stack_index,
+                })
+            })
+            .collect();
+        Value::Array(items)
     }
 
     pub fn add_lazy_tab(&mut self, url: String, title: String) -> u64 {
@@ -847,11 +1097,13 @@ impl TabManager {
         web_context: &mut WebContext,
         proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
         gshield: &GShieldEngine,
-        last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
+        last_download_dir: &Arc<Mutex<crate::downloads::DownloadPrefs>>,
         download_ops: &crate::downloads::DownloadOps,
         permission_store: &Arc<Mutex<PermissionMap>>,
         permission_broker: &PermissionBroker,
         incognito: bool,
+        privacy_mode: FingerprintMode,
+        privacy_exceptions: &[String],
         bounds: Rect,
     ) -> wry::Result<()> {
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -888,6 +1140,8 @@ impl TabManager {
         let is_embedded_settings = (normalized_initial.starts_with("file:///")
             && normalized_initial.ends_with("/g-browse/settings.html"))
             || initial_url.eq_ignore_ascii_case(crate::storage::SETTINGS_SENTINEL);
+        let is_remote_initial =
+            initial_url.starts_with("http://") || initial_url.starts_with("https://");
         let builder = if is_embedded_settings {
             // Settings opened inside an Incognito window starts directly in the
             // incognito theme (the bundle reads this init-script flag on boot).
@@ -898,6 +1152,10 @@ impl TabManager {
             } else {
                 builder.with_html(include_str!("../ui/dist/settings.html"))
             }
+        } else if is_remote_initial {
+            // Start blank so the User-Agent / client-hints override is applied
+            // before the first network request goes out.
+            builder.with_url("about:blank")
         } else {
             builder.with_url(&initial_url)
         };
@@ -907,7 +1165,11 @@ impl TabManager {
         let builder = debug_port_builder(builder, "GBROWSE_REMOTE_DEBUGGING_PORT");
         let builder = builder
             .with_bounds(bounds)
-            .with_initialization_script(shortcut_script(&ipc_token));
+            .with_initialization_script(shortcut_script(&ipc_token))
+            .with_initialization_script(privacy_shield::init_script(
+                privacy_mode,
+                privacy_exceptions,
+            ));
         // Document-start G-Shield script (bootstrap + built-in shield) must be
         // registered through the builder so it is active for the FIRST page.
         #[cfg(target_os = "windows")]
@@ -937,6 +1199,7 @@ impl TabManager {
                             | Some("gshield_generic_classes")
                             | Some("url_change")
                             | Some("shortcut")
+                            | Some("context_menu")
                             | Some("media_meta")
                     );
                     let token_ok = val.get("token").and_then(Value::as_str)
@@ -947,6 +1210,12 @@ impl TabManager {
                     match kind {
                         Some("page_click") => {
                             let _ = ipc_proxy.send_event(UserEvent::ClosePopups);
+                        }
+                        Some("context_menu") => {
+                            let _ = ipc_proxy.send_event(UserEvent::ContextMenuRequested {
+                                tab_id,
+                                data: val.clone(),
+                            });
                         }
                         Some("gshield_cosmetic_ready") => {
                             let _ =
@@ -1006,6 +1275,20 @@ impl TabManager {
                         // ever originate from the embedded settings page —
                         // never from arbitrary web content.
                         Some("request_settings_data")
+                        | Some("set_search_engine")
+                        | Some("set_appearance_mode")
+                        | Some("set_color_theme")
+                        | Some("set_fingerprint_mode")
+                        | Some("set_dns_settings")
+                        | Some("set_download_mode")
+                        | Some("choose_download_folder")
+                        | Some("reset_download_folder")
+                        | Some("choose_home_background")
+                        | Some("clear_home_background")
+                        | Some("clear_browsing_data")
+                        | Some("restart_app")
+                        | Some("open_tab_search")
+                        | Some("open_clear_data")
                         | Some("open_filters")
                         | Some("open_downloads_folder")
                         | Some("clear_history")
@@ -1138,6 +1421,10 @@ impl TabManager {
             permission_broker,
         );
 
+        privacy_shield::apply_user_agent_override(&webview);
+        if is_remote_initial {
+            let _ = webview.load_url(&initial_url);
+        }
         if tab.is_muted {
             set_webview_muted(&webview, true);
         }
@@ -1156,11 +1443,13 @@ impl TabManager {
         web_context: &mut WebContext,
         proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
         gshield: &GShieldEngine,
-        last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
+        last_download_dir: &Arc<Mutex<crate::downloads::DownloadPrefs>>,
         download_ops: &crate::downloads::DownloadOps,
         permission_store: &Arc<Mutex<PermissionMap>>,
         permission_broker: &PermissionBroker,
         incognito: bool,
+        privacy_mode: FingerprintMode,
+        privacy_exceptions: &[String],
         bounds: Rect,
     ) -> wry::Result<()> {
         if index >= self.tabs.len() {
@@ -1179,6 +1468,8 @@ impl TabManager {
             permission_store,
             permission_broker,
             incognito,
+            privacy_mode,
+            privacy_exceptions,
             bounds,
         )?;
         self.active_index = index;
@@ -1234,11 +1525,20 @@ impl TabManager {
         }
         let removed = self.tabs.remove(index);
         let saved = SavedTab {
+            url: removed.url.clone(),
+            title: removed.title.clone(),
+        };
+        let closed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.closed_tabs.push(ClosedTab {
             url: removed.url,
             title: removed.title,
-        };
-        self.closed_tabs.push(saved.clone());
-        if self.closed_tabs.len() > 20 {
+            original_index: index,
+            closed_at,
+        });
+        if self.closed_tabs.len() > 12 {
             self.closed_tabs.remove(0);
         }
         // Keep active_index pointing at the same tab: closing a tab to the

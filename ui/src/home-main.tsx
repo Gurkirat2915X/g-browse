@@ -1,3 +1,4 @@
+﻿import "./theme";
 import { render } from "solid-js/web";
 import { HomeApp } from "./HomeApp";
 import "./styles/theme.css";

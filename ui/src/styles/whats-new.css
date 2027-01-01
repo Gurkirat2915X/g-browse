@@ -1,3 +1,65 @@
+/* Product hero for the installed-version release note. */
+.whats-new-hero {
+  background:
+    radial-gradient(
+      120% 140% at 100% 0%,
+      color-mix(in srgb, var(--accent) 24%, transparent) 0%,
+      transparent 55%
+    ),
+    radial-gradient(
+      90% 120% at 0% 100%,
+      color-mix(in srgb, var(--accent) 12%, transparent) 0%,
+      transparent 60%
+    ),
+    var(--bg-panel);
+}
+
+.whats-new-hero-glow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(color-mix(in srgb, var(--text) 5%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--text) 5%, transparent) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(circle at 35% 40%, black, transparent 72%);
+  opacity: 0.55;
+}
+
+.whats-new-browser-frame {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-strip);
+  box-shadow:
+    0 24px 60px -18px rgba(0, 0, 0, 0.55),
+    0 8px 22px -10px color-mix(in srgb, var(--accent) 35%, transparent);
+  transform: perspective(1200px) rotateY(-4deg) rotateX(1.5deg);
+  transform-origin: center right;
+}
+
+.whats-new-browser-frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1240 / 760;
+  object-fit: cover;
+  object-position: top center;
+}
+
+@media (max-width: 1023px) {
+  .whats-new-browser-frame {
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .whats-new-browser-frame {
+    transform: none;
+  }
+}
+
 /* Rendered Markdown for the What's New page. */
 .whats-new-md {
   font-size: 13px;

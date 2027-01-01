@@ -9,9 +9,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+use crate::appearance::{AppearanceMode, ColorTheme, ThemeState};
+use crate::dns::{DnsMode, DnsSettings};
 use crate::permissions::{
     PermissionDecision, PermissionMap, host_from_origin, info_for_kind, load_permissions,
     permissions_to_json,
+};
+use crate::privacy_shield::FingerprintMode;
+use crate::search::{
+    SearchEngine, custom_from_json, presets as search_presets, resolve as resolve_search,
+    to_json as search_engine_json, validate_search_template, validate_suggest_template,
 };
 
 pub const HOME_SENTINEL: &str = "g-browse://home";
@@ -33,7 +40,10 @@ fn write_embedded_page(filename: &str, html: &str) -> String {
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(filename);
     let _ = fs::write(&path, html);
+    path_to_file_url(&path)
+}
 
+pub fn path_to_file_url(path: &std::path::Path) -> String {
     let normalized = path
         .to_string_lossy()
         .replace('\\', "/")
@@ -80,10 +90,41 @@ pub fn is_settings_url(url: &str, settings_file_url: &str) -> bool {
         || (is_file && normalized.ends_with("/g-browse/settings.html"))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedTab {
     pub url: String,
     pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub original_index: usize,
+    pub closed_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadMode {
+    Ask,
+    Folder,
+}
+
+impl DownloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DownloadMode::Ask => "ask",
+            DownloadMode::Folder => "folder",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "ask" => Some(DownloadMode::Ask),
+            "folder" => Some(DownloadMode::Folder),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +365,16 @@ pub struct Storage {
     search_suggestions: bool,
     vertical_tabs: bool,
     vertical_tabs_auto_collapse: bool,
+    search_engine_id: String,
+    custom_search_engine: Option<SearchEngine>,
+    appearance_mode: AppearanceMode,
+    color_theme: ColorTheme,
+    fingerprint_mode: FingerprintMode,
+    fingerprint_exceptions: HashSet<String>,
+    dns_settings: DnsSettings,
+    home_background: Option<String>,
+    download_mode: DownloadMode,
+    download_dir: Option<String>,
     preferences: Map<String, Value>,
     writer_tx: Option<Sender<(PathBuf, Value)>>,
     writer_handle: Option<JoinHandle<()>>,
@@ -367,6 +418,66 @@ impl Storage {
             .get("vertical_tabs_auto_collapse")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let search_engine_id = preferences
+            .get("search_engine")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|id| id == "custom" || search_presets().iter().any(|p| &p.id == id))
+            .unwrap_or_else(|| "google".to_string());
+        let custom_search_engine = preferences
+            .get("custom_search_engine")
+            .and_then(custom_from_json);
+        let appearance_mode = preferences
+            .get("appearance_mode")
+            .and_then(Value::as_str)
+            .and_then(AppearanceMode::from_str)
+            .unwrap_or(AppearanceMode::System);
+        let color_theme = preferences
+            .get("color_theme")
+            .and_then(Value::as_str)
+            .and_then(ColorTheme::from_str)
+            .unwrap_or(ColorTheme::Graphite);
+        // Fingerprint protection defaults to Standard for all users.
+        let fingerprint_mode = preferences
+            .get("fingerprint_mode")
+            .and_then(Value::as_str)
+            .and_then(FingerprintMode::from_str)
+            .unwrap_or(FingerprintMode::Standard);
+        let fingerprint_exceptions: HashSet<String> = if incognito {
+            HashSet::new()
+        } else {
+            preferences
+                .get("fingerprint_exceptions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let dns_settings = crate::dns::settings_from_prefs(|key| preferences.get(key).cloned());
+        let home_background = preferences
+            .get("home_background")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|name| {
+                !name.contains(['/', '\\', ':'])
+                    && name.starts_with("home-background.")
+                    && dir.join(name).is_file()
+            });
+        let download_mode = preferences
+            .get("download_mode")
+            .and_then(Value::as_str)
+            .and_then(DownloadMode::from_str)
+            .unwrap_or(DownloadMode::Ask);
+        let download_dir = preferences
+            .get("download_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_absolute())
+            .map(str::to_string);
 
         let (tx, rx) = mpsc::channel::<(PathBuf, Value)>();
         let writer_handle = thread::Builder::new()
@@ -387,6 +498,16 @@ impl Storage {
             search_suggestions,
             vertical_tabs,
             vertical_tabs_auto_collapse,
+            search_engine_id,
+            custom_search_engine,
+            appearance_mode,
+            color_theme,
+            fingerprint_mode,
+            fingerprint_exceptions,
+            dns_settings,
+            home_background,
+            download_mode,
+            download_dir,
             preferences,
             writer_tx: Some(tx),
             writer_handle,
@@ -403,6 +524,374 @@ impl Storage {
 
     pub fn vertical_tabs_auto_collapse(&self) -> bool {
         self.vertical_tabs_auto_collapse
+    }
+
+    pub fn search_engine(&self) -> SearchEngine {
+        resolve_search(&self.search_engine_id, self.custom_search_engine.as_ref())
+    }
+
+    pub fn search_settings_json(&self) -> Value {
+        let presets: Vec<Value> = search_presets().iter().map(search_engine_json).collect();
+        json!({
+            "engine": search_engine_json(&self.search_engine()),
+            "presets": presets,
+            "custom": self.custom_search_engine.as_ref().map(search_engine_json),
+        })
+    }
+
+    /// Validates and saves the selected search engine. Custom engine details
+    /// are optional unless `id == "custom"`.
+    pub fn set_search_engine(
+        &mut self,
+        id: &str,
+        custom: Option<(String, String, String)>,
+    ) -> Result<(), String> {
+        let custom_engine = if id == "custom" {
+            let (name, search_url, suggest_url) =
+                custom.ok_or_else(|| "Custom engine details are required".to_string())?;
+            let name = name.trim().to_string();
+            let search_url = search_url.trim().to_string();
+            let suggest_url = suggest_url.trim().to_string();
+            if name.is_empty() || name.len() > 40 {
+                return Err("Engine name is required (max 40 characters)".into());
+            }
+            validate_search_template(&search_url)?;
+            validate_suggest_template(&suggest_url)?;
+            Some(SearchEngine {
+                id: "custom".into(),
+                name,
+                search_url,
+                suggest_url: (!suggest_url.is_empty()).then_some(suggest_url),
+                custom: true,
+            })
+        } else {
+            if !search_presets().iter().any(|p| p.id == id) {
+                return Err("Unknown search engine".into());
+            }
+            self.custom_search_engine.clone()
+        };
+        self.search_engine_id = id.to_string();
+        self.custom_search_engine = custom_engine;
+        self.preferences
+            .insert("search_engine".to_string(), json!(id));
+        if let Some(engine) = &self.custom_search_engine
+            && let Ok(encoded) = serde_json::to_value(search_engine_json(engine))
+        {
+            self.preferences
+                .insert("custom_search_engine".to_string(), encoded);
+        }
+        self.persist_preferences();
+        Ok(())
+    }
+
+    pub fn theme_state(&self) -> ThemeState {
+        ThemeState {
+            mode: self.appearance_mode,
+            skin: self.color_theme,
+        }
+    }
+
+    pub fn appearance_mode(&self) -> AppearanceMode {
+        self.appearance_mode
+    }
+
+    pub fn set_appearance_mode(&mut self, mode: AppearanceMode) {
+        self.appearance_mode = mode;
+        self.preferences
+            .insert("appearance_mode".to_string(), json!(mode.as_str()));
+        self.persist_preferences();
+    }
+
+    pub fn set_color_theme(&mut self, skin: ColorTheme) {
+        self.color_theme = skin;
+        self.preferences
+            .insert("color_theme".to_string(), json!(skin.id()));
+        self.persist_preferences();
+    }
+
+    pub fn fingerprint_mode(&self) -> FingerprintMode {
+        self.fingerprint_mode
+    }
+
+    pub fn fingerprint_exceptions(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.fingerprint_exceptions.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
+    pub fn set_fingerprint_mode(&mut self, mode: FingerprintMode) {
+        self.fingerprint_mode = mode;
+        self.preferences
+            .insert("fingerprint_mode".to_string(), json!(mode.as_str()));
+        self.persist_preferences();
+    }
+
+    /// `allow` true means fingerprint protection is allowed for this origin;
+    /// false adds a per-site exception that disables protections there.
+    /// Incognito exceptions stay in memory and never rewrite preferences.
+    pub fn set_fingerprint_allowed(&mut self, origin: &str, allow: bool) {
+        if origin.is_empty() {
+            return;
+        }
+        let changed = if allow {
+            self.fingerprint_exceptions.remove(origin)
+        } else {
+            self.fingerprint_exceptions.insert(origin.to_string())
+        };
+        if !changed {
+            return;
+        }
+        if self.persist_permissions {
+            let list: Vec<String> = self.fingerprint_exceptions.iter().cloned().collect();
+            self.preferences
+                .insert("fingerprint_exceptions".to_string(), json!(list));
+            self.persist_preferences();
+        }
+    }
+
+    pub fn fingerprint_allowed_for(&self, origin: &str) -> bool {
+        !self.fingerprint_exceptions.contains(origin)
+    }
+
+    #[cfg(test)]
+    pub fn home_background_filename(&self) -> Option<&str> {
+        self.home_background.as_deref()
+    }
+
+    pub fn home_background_url(&self) -> Option<String> {
+        let name = self.home_background.as_deref()?;
+        let path = self.dir.join(name);
+        path.is_file().then(|| path_to_file_url(&path))
+    }
+
+    /// Data URL used for the Settings thumbnail (the Settings page is hosted
+    /// via NavigateToString/about:blank and cannot load local file:// images).
+    pub fn home_background_preview_data_url(&self) -> Option<String> {
+        use base64::Engine as _;
+        let name = self.home_background.as_deref()?;
+        let path = self.dir.join(name);
+        let bytes = fs::read(&path).ok()?;
+        if bytes.len() > 2_500_000 {
+            return None;
+        }
+        let mime = match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            Some("bmp") => "image/bmp",
+            _ => "application/octet-stream",
+        };
+        Some(format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ))
+    }
+
+    /// Copies a user-selected image into app data as the home page background.
+    pub fn set_home_background_from_path(
+        &mut self,
+        source: &std::path::Path,
+    ) -> Result<(), String> {
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+        ) {
+            return Err("Choose a PNG, JPG, WebP, GIF, or BMP image".into());
+        }
+        let bytes =
+            fs::read(source).map_err(|_| "Could not read the selected image".to_string())?;
+        if bytes.is_empty() || bytes.len() > 30 * 1024 * 1024 {
+            return Err("Image is empty or larger than 30 MB".into());
+        }
+        let dest_name = format!("home-background.{ext}");
+        let dest = self.dir.join(&dest_name);
+        let tmp = self.dir.join(format!("{dest_name}.tmp"));
+        fs::write(&tmp, &bytes).map_err(|_| "Could not save the background image".to_string())?;
+        fs::rename(&tmp, &dest).map_err(|_| "Could not save the background image".to_string())?;
+        // Remove stale copies with other extensions.
+        for other in ["png", "jpg", "jpeg", "webp", "gif", "bmp"] {
+            let candidate = self.dir.join(format!("home-background.{other}"));
+            if candidate != dest {
+                let _ = fs::remove_file(candidate);
+            }
+        }
+        self.home_background = Some(dest_name.clone());
+        self.preferences
+            .insert("home_background".to_string(), json!(dest_name));
+        self.persist_preferences();
+        Ok(())
+    }
+
+    pub fn clear_home_background(&mut self) {
+        if let Some(name) = self.home_background.take() {
+            let _ = fs::remove_file(self.dir.join(name));
+        }
+        self.preferences.remove("home_background");
+        self.persist_preferences();
+    }
+
+    pub fn download_mode(&self) -> DownloadMode {
+        self.download_mode
+    }
+
+    pub fn download_folder(&self) -> PathBuf {
+        self.download_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(downloads_dir)
+    }
+
+    pub fn download_folder_custom(&self) -> bool {
+        self.download_dir.is_some()
+    }
+
+    pub fn downloads_settings_json(&self) -> Value {
+        json!({
+            "mode": self.download_mode.as_str(),
+            "folder": self.download_folder().to_string_lossy(),
+            "custom": self.download_folder_custom(),
+            "system_default": downloads_dir().to_string_lossy(),
+        })
+    }
+
+    pub fn set_download_mode(&mut self, mode: DownloadMode) {
+        self.download_mode = mode;
+        self.preferences
+            .insert("download_mode".to_string(), json!(mode.as_str()));
+        self.persist_preferences();
+    }
+
+    pub fn set_download_folder(&mut self, folder: Option<PathBuf>) {
+        self.download_dir = folder
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.trim().is_empty());
+        match &self.download_dir {
+            Some(path) => {
+                self.preferences
+                    .insert("download_dir".to_string(), json!(path));
+            }
+            None => {
+                self.preferences.remove("download_dir");
+            }
+        }
+        self.persist_preferences();
+    }
+
+    pub fn dns_settings(&self) -> &DnsSettings {
+        &self.dns_settings
+    }
+
+    pub fn set_dns_settings(
+        &mut self,
+        mode: DnsMode,
+        provider: &str,
+        custom_url: &str,
+        fallback: bool,
+    ) -> Result<(), String> {
+        let custom_url = custom_url.trim().to_string();
+        if provider == "custom" {
+            crate::dns::normalize_template(&custom_url)?;
+        } else if !crate::dns::PROVIDERS.iter().any(|p| p.id == provider) {
+            return Err("Unknown DNS provider".into());
+        }
+        self.dns_settings = DnsSettings {
+            mode,
+            provider: provider.to_string(),
+            custom_url,
+            fallback,
+        };
+        self.preferences
+            .insert("dns_mode".to_string(), json!(mode.as_str()));
+        self.preferences
+            .insert("dns_provider".to_string(), json!(provider));
+        self.preferences.insert(
+            "dns_custom_url".to_string(),
+            json!(self.dns_settings.custom_url),
+        );
+        self.preferences
+            .insert("dns_fallback".to_string(), json!(fallback));
+        self.persist_preferences();
+        Ok(())
+    }
+
+    /// Clears history entries visited at or after `cutoff_secs` (pass 0 for
+    /// all time). Returns the number of removed entries.
+    pub fn clear_history_since(&mut self, cutoff_secs: u64) -> usize {
+        let before = self.history.len();
+        self.history.retain(|h| h.last_visited < cutoff_secs);
+        let removed = before - self.history.len();
+        if removed > 0 {
+            self.save_history();
+        }
+        removed
+    }
+
+    pub fn recently_closed(&self) -> Vec<ClosedTab> {
+        let path = self.dir.join("recently_closed.json");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+            return Vec::new();
+        };
+        arr.into_iter()
+            .filter_map(|item| {
+                let url = item.get("url")?.as_str()?.to_string();
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("New Tab")
+                    .to_string();
+                let original_index = item
+                    .get("original_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let closed_at = item.get("closed_at").and_then(Value::as_u64).unwrap_or(0);
+                Some(ClosedTab {
+                    url,
+                    title,
+                    original_index,
+                    closed_at,
+                })
+            })
+            .take(12)
+            .collect()
+    }
+
+    pub fn save_recently_closed(&self, tabs: &[ClosedTab]) {
+        if !self.persist_permissions {
+            return;
+        }
+        let arr: Vec<Value> = tabs
+            .iter()
+            .take(12)
+            .map(|t| {
+                json!({
+                    "url": t.url,
+                    "title": t.title,
+                    "original_index": t.original_index,
+                    "closed_at": t.closed_at,
+                })
+            })
+            .collect();
+        self.write_async("recently_closed.json", Value::Array(arr));
+    }
+
+    pub fn clear_recently_closed(&self) {
+        if self.persist_permissions {
+            self.write_async("recently_closed.json", Value::Array(Vec::new()));
+        }
     }
 
     fn persist_preferences(&self) {
@@ -1042,6 +1531,16 @@ mod tests {
             search_suggestions: false,
             vertical_tabs: false,
             vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".to_string(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
             preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
@@ -1160,6 +1659,16 @@ mod tests {
             search_suggestions: false,
             vertical_tabs: false,
             vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".to_string(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
             preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
@@ -1179,6 +1688,16 @@ mod tests {
             search_suggestions: false,
             vertical_tabs: false,
             vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".to_string(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
             preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
@@ -1207,6 +1726,16 @@ mod tests {
             search_suggestions: false,
             vertical_tabs: false,
             vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".to_string(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
             preferences,
             writer_tx: None,
             writer_handle: None,
@@ -1313,6 +1842,16 @@ mod tests {
             search_suggestions: false,
             vertical_tabs: false,
             vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".to_string(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
             preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
@@ -1328,6 +1867,260 @@ mod tests {
             s2.permission_decision("https://example.com", "microphone"),
             Some(PermissionDecision::Allow)
         );
+    }
+
+    #[test]
+    fn clear_history_since_respects_cutoff_and_all_time() {
+        let mut s = storage_with(
+            vec![
+                entry("https://old.test/", "Old", 1, 100),
+                entry("https://new.test/", "New", 1, 1000),
+            ],
+            vec![],
+        );
+        assert_eq!(s.clear_history_since(500), 1);
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].url, "https://old.test/");
+        assert_eq!(s.clear_history_since(0), 1);
+        assert!(s.history.is_empty());
+    }
+
+    #[test]
+    fn search_engine_preferences_validate_and_persist() {
+        let dir = std::env::temp_dir().join(format!("g-browse-search-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut s = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: true,
+            search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".into(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
+            preferences: Map::new(),
+            writer_tx: None,
+            writer_handle: None,
+        };
+        assert_eq!(s.search_engine().id, "google");
+        assert_eq!(s.set_search_engine("duckduckgo", None), Ok(()));
+        assert_eq!(s.search_engine().name, "DuckDuckGo");
+        assert!(s.set_search_engine("custom", None).is_err());
+        assert!(
+            s.set_search_engine(
+                "custom",
+                Some((
+                    "Local".into(),
+                    "http://example.com/search?q=%s".into(),
+                    String::new()
+                ))
+            )
+            .is_err(),
+            "insecure non-localhost custom search fails"
+        );
+        assert_eq!(
+            s.set_search_engine(
+                "custom",
+                Some((
+                    "Local".into(),
+                    "https://example.com/search?q=%s".into(),
+                    "https://example.com/suggest?q=%s".into()
+                ))
+            ),
+            Ok(())
+        );
+        assert!(s.search_engine().suggest_url.is_some());
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("preferences.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["search_engine"], "custom");
+        assert_eq!(raw["custom_search_engine"]["name"], "Local");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearance_fingerprint_and_dns_preferences_persist_live() {
+        let dir = std::env::temp_dir().join(format!(
+            "g-browse-privacy-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut s = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: true,
+            search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".into(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
+            preferences: Map::new(),
+            writer_tx: None,
+            writer_handle: None,
+        };
+        // Default fingerprint mode is Standard even for existing users with no pref.
+        assert_eq!(s.fingerprint_mode(), FingerprintMode::Standard);
+        s.set_appearance_mode(AppearanceMode::Dark);
+        s.set_color_theme(ColorTheme::Emerald);
+        s.set_fingerprint_mode(FingerprintMode::Strict);
+        s.set_fingerprint_allowed("https://allowed.test", false);
+        assert!(!s.fingerprint_allowed_for("https://allowed.test"));
+        s.set_fingerprint_allowed("https://allowed.test", true);
+        assert!(s.fingerprint_allowed_for("https://allowed.test"));
+        assert!(
+            s.set_dns_settings(DnsMode::Secure, "custom", "http://bad.test/q", false)
+                .is_err()
+        );
+        assert!(
+            s.set_dns_settings(
+                DnsMode::Secure,
+                "custom",
+                "https://dns.example/dns-query",
+                true
+            )
+            .is_ok()
+        );
+        assert!(s.dns_settings().browser_args().contains("automatic"));
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("preferences.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["appearance_mode"], "dark");
+        assert_eq!(raw["color_theme"], "emerald");
+        assert_eq!(raw["fingerprint_mode"], "strict");
+        assert_eq!(raw["dns_mode"], "secure");
+        assert_eq!(raw["dns_fallback"], true);
+        assert_eq!(raw["dns_custom_url"], "https://dns.example/dns-query");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_background_copies_and_clears_image() {
+        let dir = std::env::temp_dir().join(format!("g-browse-homebg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("pick.png");
+        fs::write(&src, [137u8, 80, 78, 71]).unwrap();
+        let mut s = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: true,
+            search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".into(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
+            preferences: Map::new(),
+            writer_tx: None,
+            writer_handle: None,
+        };
+        assert!(s.home_background_url().is_none());
+        assert!(s.home_background_preview_data_url().is_none());
+        let bad = dir.join("pick.txt");
+        fs::write(&bad, b"nope").unwrap();
+        assert!(s.set_home_background_from_path(&bad).is_err());
+        assert!(s.set_home_background_from_path(&src).is_ok());
+        assert_eq!(s.home_background_filename(), Some("home-background.png"));
+        let url = s.home_background_url().unwrap();
+        assert!(url.starts_with("file:///"));
+        assert!(url.ends_with("/home-background.png"));
+        assert!(dir.join("home-background.png").is_file());
+        assert!(
+            s.home_background_preview_data_url()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+        s.clear_home_background();
+        assert!(s.home_background_filename().is_none());
+        assert!(!dir.join("home-background.png").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_preferences_default_to_ask_and_persist_custom_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "g-browse-download-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut s = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: true,
+            search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            search_engine_id: "google".into(),
+            custom_search_engine: None,
+            appearance_mode: AppearanceMode::System,
+            color_theme: ColorTheme::Graphite,
+            fingerprint_mode: FingerprintMode::Standard,
+            fingerprint_exceptions: HashSet::new(),
+            dns_settings: DnsSettings::default(),
+            home_background: None,
+            download_mode: DownloadMode::Ask,
+            download_dir: None,
+            preferences: Map::new(),
+            writer_tx: None,
+            writer_handle: None,
+        };
+        assert_eq!(s.download_mode(), DownloadMode::Ask);
+        assert_eq!(s.download_folder(), downloads_dir());
+        assert!(!s.download_folder_custom());
+
+        let custom = dir.join("custom downloads");
+        s.set_download_mode(DownloadMode::Folder);
+        s.set_download_folder(Some(custom.clone()));
+        assert_eq!(s.download_mode(), DownloadMode::Folder);
+        assert_eq!(s.download_folder(), custom);
+        assert!(s.download_folder_custom());
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("preferences.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["download_mode"], "folder");
+        assert_eq!(raw["download_dir"], custom.to_string_lossy().as_ref());
+
+        s.set_download_folder(None);
+        assert_eq!(s.download_folder(), downloads_dir());
+        let raw_after: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("preferences.json")).unwrap())
+                .unwrap();
+        assert!(raw_after.get("download_dir").is_none());
+        assert_eq!(raw_after["download_mode"], "folder");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,23 +1,48 @@
-//! What's New: cached GitHub Release notes for the running version, rendered
-//! as Markdown in Settings.
+//! What's New: bundled release notes for the installed G-browse version.
+//!
+//! Notes are compiled into the binary (single source of truth with the release
+//! tag message) so the page works offline, makes no network requests, and only
+//! ever describes the running version.
 
 use std::fs;
-use std::path::Path;
-use std::thread;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tao::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
 use crate::gshield::write_atomic;
 use crate::storage::app_data_dir;
-use crate::updater::{
-    CURRENT_VERSION, RELEASE_REPO, UPDATE_CHECK_INTERVAL_SECS, http_get_bytes, now_secs,
-};
+use crate::updater::{CURRENT_VERSION, RELEASE_REPO};
 
-const MAX_RELEASES: usize = 10;
-const MAX_BODY_BYTES: usize = 200_000;
+/// Version whose bundled notes are compiled into this build.
+pub const BUNDLED_NOTES_VERSION: &str = "0.2.2";
+
+/// Markdown shown on What's New for the installed version. Keep this in sync
+/// with the annotated release tag body used for the GitHub Release.
+pub const BUNDLED_NOTES_BODY: &str = r##"### Search engines
+- Choose **Google, Bing, DuckDuckGo, Brave Search, Startpage, Ecosia, or Yahoo**, or add a **custom search engine** with a search URL (`%s`) and optional autocomplete URL.
+- The chosen engine now powers the address bar, suggestion rows, home page, placeholders, and the context-menu "Search with" action.
+- Opt-in search autocomplete follows the selected engine and stays disabled in Incognito.
+
+### Themes, skins & home background
+- New **System / Light / Dark** appearance modes with live Windows theme tracking.
+- Eight color skins: **Graphite, Ocean, Violet, Rose, Emerald, Amber, Nord, and Onyx**, applied across every toolbar, popup, Settings page, native window color, and website color scheme.
+- **Incognito now follows your selected theme and skin** instead of a forced purple window, while keeping a clear incognito badge and private data rules.
+- Appearance → **Home background** lets you choose a custom image (PNG, JPG, WebP, GIF, or BMP, up to 30 MB), with preview, reset, and readable pill backgrounds for the subtitle and search footer.
+
+### Privacy & security
+- **Fingerprint protection** on by default in **Standard** mode (with **Off** and **Strict** options and per-site exceptions in the site controls menu): canvas/audio/WebGL masking, hardware and screen normalization, media-device label hiding before permission, normalized User-Agent and client hints, and WebRTC public-interface handling.
+- **Secure DNS (DNS-over-HTTPS)** with Cloudflare, Cloudflare Family, Quad9, Google, AdGuard, or a custom HTTPS DoH URL, plus optional system fallback and restart-to-apply flow.
+- Reduced background network activity and telemetry flags: background networking, component updates, sync, pings, breakpad, metrics reporting, and Privacy Sandbox/tracking APIs disabled.
+- **Clear browsing data** dialog (`Ctrl+Shift+Delete` or Settings → Privacy) with Last hour / 24 hours / 7 days / All time ranges and categories for history, cookies/site data, cache, download history, and site permissions (kept by default).
+
+### Browsing & productivity
+- **Right-click context menu** with Back/Forward/Reload, Copy/Cut/Paste/Select all, search selected text with your engine, open links in a new tab or window, copy link address, and image actions including Save image as.
+- **Tab search** with `Ctrl+Shift+A` or the sidebar search button: fuzzy filtering with highlighted matches, keyboard navigation, and a **Recently closed** section (last 12 tabs, persisted for normal windows, in-memory only in Incognito).
+- **Download location settings**: keep **Ask every time** (default) or choose **Save to default folder**, starting with the system Downloads folder and customizable via a native folder picker.
+- **Permissions** page now has search, **All / Allowed / Blocked** filter chips, and 20-per-page pagination.
+- **What's New** now shows only the installed version's bundled release notes with a product hero and homepage preview.
+"##;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseNote {
@@ -26,85 +51,21 @@ pub struct ReleaseNote {
     pub url: String,
     pub published_at: String,
     pub body: String,
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
-struct CacheFile {
-    releases: Vec<ReleaseNote>,
-    fetched_at: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct SeenFile {
     seen_version: String,
 }
 
-fn whats_new_dir() -> std::path::PathBuf {
+fn whats_new_dir() -> PathBuf {
     app_data_dir().join("whats-new")
 }
 
-fn cache_path() -> std::path::PathBuf {
-    whats_new_dir().join("releases.json")
-}
-
-fn seen_path() -> std::path::PathBuf {
+fn seen_path() -> PathBuf {
     whats_new_dir().join("seen.json")
-}
-
-fn current_tag() -> String {
-    format!("v{CURRENT_VERSION}")
-}
-
-/// True when a cached refresh is still within the 24-hour throttle window.
-/// A missing timestamp or a timestamp in the future (clock skew) counts as
-/// stale so the cache gets refreshed.
-fn cache_fresh(fetched_at: Option<u64>, now: u64) -> bool {
-    match fetched_at {
-        Some(at) => now >= at && now.saturating_sub(at) < UPDATE_CHECK_INTERVAL_SECS,
-        None => false,
-    }
-}
-
-fn read_cache_file(path: &Path) -> CacheFile {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return CacheFile::default();
-    };
-    serde_json::from_str::<CacheFile>(&raw).unwrap_or_default()
-}
-
-fn write_cache_file(path: &Path, cache: &CacheFile) {
-    if let Some(parent) = path.parent()
-        && !parent.exists()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    if let Ok(json) = serde_json::to_string_pretty(cache) {
-        let _ = write_atomic(path, json.as_bytes());
-    }
-}
-
-fn load_cache() -> Vec<ReleaseNote> {
-    read_cache_file(&cache_path()).releases
-}
-
-fn save_cache(releases: &[ReleaseNote]) {
-    write_cache_file(
-        &cache_path(),
-        &CacheFile {
-            releases: releases.to_vec(),
-            fetched_at: Some(now_secs()),
-        },
-    );
-}
-
-/// Records a refresh attempt timestamp without discarding any existing cached
-/// releases, so failed attempts (rate limits, offline) still throttle startup.
-fn record_refresh_attempt_at(path: &Path, now: u64) {
-    let mut cache = read_cache_file(path);
-    cache.fetched_at = Some(now);
-    write_cache_file(path, &cache);
 }
 
 fn load_seen_version() -> String {
@@ -115,121 +76,47 @@ fn load_seen_version() -> String {
         .unwrap_or_default()
 }
 
-/// Parses the GitHub `/releases` JSON array into release notes (drafts and
-/// prereleases dropped, bodies capped).
-fn parse_releases_json(raw: &[u8]) -> Vec<ReleaseNote> {
-    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(raw) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        if item.get("draft").and_then(Value::as_bool).unwrap_or(false)
-            || item
-                .get("prerelease")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        {
-            continue;
-        }
-        let tag = item
-            .get("tag_name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if tag.is_empty() {
-            continue;
-        }
-        let mut body = item
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if body.len() > MAX_BODY_BYTES {
-            let mut cut = MAX_BODY_BYTES;
-            while !body.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            body.truncate(cut);
-            body.push_str("\n\n…");
-        }
-        out.push(ReleaseNote {
-            tag,
-            name: item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            url: item
-                .get("html_url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            published_at: item
-                .get("published_at")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            body,
-        });
-        if out.len() >= MAX_RELEASES {
-            break;
-        }
-    }
-    out
+pub fn normalize_version(value: &str) -> String {
+    value.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
-/// Merges the updater's staged notes (`last_release_notes.json`, written when
-/// an update is downloaded) into the cache so the page works offline right
-/// after restarting into a new version.
-fn seed_from_last_notes(mut releases: Vec<ReleaseNote>) -> Vec<ReleaseNote> {
-    let notes_path = app_data_dir().join("last_release_notes.json");
-    let Ok(raw) = fs::read_to_string(notes_path) else {
-        return releases;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return releases;
-    };
-    let tag = val.get("tag").and_then(Value::as_str).unwrap_or("");
-    if tag != current_tag() {
-        return releases;
-    }
-    if releases.iter().any(|r| r.tag == tag) {
-        return releases;
-    }
-    let body = val
-        .get("body")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    releases.insert(
-        0,
-        ReleaseNote {
-            tag: tag.to_string(),
-            name: tag.to_string(),
-            url: val
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            published_at: String::new(),
-            body,
+/// Builds the release note for `version`. Only the bundled version has notes;
+/// other versions receive an empty fallback note instead of another release's
+/// notes, keeping the page strictly installed-version-only.
+pub fn bundled_release_for(version: &str) -> ReleaseNote {
+    let normalized = normalize_version(version);
+    let matches_bundled = normalized == normalize_version(BUNDLED_NOTES_VERSION);
+    let tag = format!("v{normalized}");
+    ReleaseNote {
+        tag: tag.clone(),
+        name: format!("G-browse v{normalized}"),
+        url: format!("https://github.com/{RELEASE_REPO}/releases/tag/{tag}"),
+        published_at: String::new(),
+        body: if matches_bundled {
+            BUNDLED_NOTES_BODY.to_string()
+        } else {
+            String::new()
         },
-    );
-    releases
+        source: if matches_bundled {
+            "bundled".to_string()
+        } else {
+            "unavailable".to_string()
+        },
+    }
 }
 
 fn compute_state() -> Value {
-    let releases = seed_from_last_notes(load_cache());
-    let seen = load_seen_version();
     let current = CURRENT_VERSION.to_string();
+    let seen = load_seen_version();
     let is_new = seen != current;
-    let current_in_list = releases.iter().any(|r| r.tag == current_tag());
+    let release = bundled_release_for(&current);
+    let has_notes = !release.body.trim().is_empty();
     json!({
         "current_version": current,
         "seen_version": seen,
         "is_new": is_new,
-        "releases": releases,
-        "has_current": current_in_list,
+        "has_notes": has_notes,
+        "release": release,
     })
 }
 
@@ -255,131 +142,43 @@ pub fn mark_seen() -> Value {
     compute_state()
 }
 
-/// Refreshes the cached release notes from GitHub in the background.
-///
-/// - Skipped entirely when `persist` is false (Incognito): private sessions
-///   never touch disk or the network.
-/// - Throttled to once every 24 hours via `CacheFile.fetched_at`.
-/// - The attempt timestamp is recorded before the request, preserving existing
-///   cached releases if the request fails.
-pub fn refresh_async(proxy: EventLoopProxy<UserEvent>, persist: bool) {
-    if !persist {
-        return;
-    }
-    let cache = read_cache_file(&cache_path());
-    if cache_fresh(cache.fetched_at, now_secs()) {
-        return;
-    }
-    thread::spawn(move || {
-        record_refresh_attempt_at(&cache_path(), now_secs());
-        let url =
-            format!("https://api.github.com/repos/{RELEASE_REPO}/releases?per_page={MAX_RELEASES}");
-        let Ok((code, bytes)) = http_get_bytes(&url, 10) else {
-            return;
-        };
-        if !(200..300).contains(&code) {
-            return;
-        }
-        let notes = parse_releases_json(&bytes);
-        if notes.is_empty() {
-            return;
-        }
-        let merged = seed_from_last_notes(notes);
-        save_cache(&merged);
-        let _ = proxy.send_event(UserEvent::WhatsNewUpdated);
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_releases_and_skips_drafts() {
-        let raw = br##"[
-            {"tag_name":"v0.2.0","name":"v0.2.0","html_url":"https://example.com/r","published_at":"2027-01-01T00:00:00Z","body":"# Big release\n- stuff","draft":false,"prerelease":false},
-            {"tag_name":"v0.3.0-rc","name":"rc","html_url":"","published_at":"","body":"pre","draft":false,"prerelease":true},
-            {"tag_name":"v0.4.0","name":"draft","html_url":"","published_at":"","body":"x","draft":true,"prerelease":false}
-        ]"##;
-        let notes = parse_releases_json(raw);
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].tag, "v0.2.0");
-        assert!(notes[0].body.contains("Big release"));
-        assert_eq!(parse_releases_json(b"not json").len(), 0);
+    fn matches_bundled_version_with_optional_v_prefix() {
+        let a = bundled_release_for("0.2.2");
+        let b = bundled_release_for("v0.2.2");
+        let c = bundled_release_for("V0.2.2");
+        assert_eq!(a.source, "bundled");
+        assert_eq!(a.body, BUNDLED_NOTES_BODY);
+        assert_eq!(a.body, b.body);
+        assert_eq!(a.body, c.body);
+        assert_eq!(a.tag, "v0.2.2");
+        assert!(a.url.ends_with("/releases/tag/v0.2.2"));
     }
 
     #[test]
-    fn caps_body_size() {
-        let big = "a".repeat(MAX_BODY_BYTES + 5000);
-        let raw = serde_json::json!([{
-            "tag_name": "v1.0.0",
-            "name": "v1.0.0",
-            "html_url": "https://example.com",
-            "published_at": "",
-            "body": big,
-            "draft": false,
-            "prerelease": false
-        }])
-        .to_string();
-        let notes = parse_releases_json(raw.as_bytes());
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].body.len() <= MAX_BODY_BYTES + 8);
-
-        // Respects UTF-8 boundaries when truncating.
-        let utf8 = "é".repeat(MAX_BODY_BYTES);
-        let raw = serde_json::json!([{
-            "tag_name": "v1.0.0",
-            "name": "v1.0.0",
-            "html_url": "",
-            "published_at": "",
-            "body": utf8,
-            "draft": false,
-            "prerelease": false
-        }])
-        .to_string();
-        let notes = parse_releases_json(raw.as_bytes());
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].body.is_char_boundary(notes[0].body.len()));
+    fn other_versions_never_show_bundled_notes() {
+        let other = bundled_release_for("9.9.9");
+        assert_eq!(other.source, "unavailable");
+        assert!(other.body.is_empty());
+        assert_eq!(other.name, "G-browse v9.9.9");
     }
 
     #[test]
-    fn cache_freshness_respects_24_hour_window() {
-        let now = 1_800_000_000u64;
-        assert!(!cache_fresh(None, now));
-        assert!(cache_fresh(Some(now), now));
-        assert!(cache_fresh(Some(now - 23 * 3600), now));
-        assert!(!cache_fresh(Some(now - 24 * 3600), now));
-        assert!(!cache_fresh(Some(now + 100), now));
+    fn bundled_notes_are_non_empty_markdown() {
+        assert!(BUNDLED_NOTES_BODY.contains("Search engines"));
+        assert!(BUNDLED_NOTES_BODY.contains("Fingerprint protection"));
+        assert!(BUNDLED_NOTES_BODY.contains("Home background"));
+        assert!(BUNDLED_NOTES_BODY.len() > 500);
     }
 
     #[test]
-    fn legacy_cache_without_fetched_at_loads_and_refreshes() {
-        let dir =
-            std::env::temp_dir().join(format!("g-browse-whats-new-legacy-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let path = dir.join("releases.json");
-        fs::write(
-            &path,
-            r#"{"releases":[{"tag":"v0.1.0","name":"Old","url":"","published_at":"","body":"notes"}]}"#,
-        )
-        .unwrap();
-        let cache = read_cache_file(&path);
-        assert_eq!(cache.releases.len(), 1);
-        assert_eq!(cache.fetched_at, None);
-        assert!(!cache_fresh(cache.fetched_at, 1_800_000_000));
-
-        // Recording an attempt while throttled keeps existing releases.
-        record_refresh_attempt_at(&path, 1_800_000_000);
-        let cache = read_cache_file(&path);
-        assert_eq!(cache.releases.len(), 1);
-        assert_eq!(cache.releases[0].tag, "v0.1.0");
-        assert_eq!(cache.fetched_at, Some(1_800_000_000));
-        assert!(cache_fresh(cache.fetched_at, 1_800_000_000 + 60));
-        assert!(!cache_fresh(
-            cache.fetched_at,
-            1_800_000_000 + UPDATE_CHECK_INTERVAL_SECS
-        ));
-
-        let _ = fs::remove_dir_all(&dir);
+    fn normalize_version_trims_whitespace_prefix_and_case() {
+        assert_eq!(normalize_version(" v0.2.2 "), "0.2.2");
+        assert_eq!(normalize_version("V1.2.3"), "1.2.3");
+        assert_eq!(normalize_version("0.2.2"), "0.2.2");
     }
 }

@@ -1,11 +1,12 @@
+﻿import "./theme";
 import { render } from "solid-js/web";
 import { SettingsApp } from "./SettingsApp";
 import "./styles/theme.css";
 import "./styles/settings.css";
 import "./styles/whats-new.css";
 
-// Lets the Rust host switch the Settings page to the incognito purple theme
-// when it is opened in an Incognito window.
+// Lets the Rust host mark the Settings page as Incognito (badges/labels only;
+// colors still follow the selected global theme and skin).
 window.__gbrowseSetIncognito = (on) => {
   if (on) {
     document.documentElement.dataset.incognito = "true";

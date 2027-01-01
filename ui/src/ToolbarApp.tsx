@@ -3,6 +3,8 @@ import type { Accessor, Setter } from "solid-js";
 import { FindBar } from "./components/FindBar";
 import { NavBar } from "./components/NavBar";
 import { TabStrip } from "./components/TabStrip";
+import { formatSearchUrl } from "./searchEngine";
+import type { SearchEngineInfo } from "./ipc";
 import {
   postIpc,
   type NowPlayingData,
@@ -35,6 +37,7 @@ export interface ToolbarBridge {
   isLoading: Accessor<boolean>;
   isBookmarked: Accessor<boolean>;
   incognito: Accessor<boolean>;
+  searchEngine: Accessor<SearchEngineInfo>;
   verticalTabs: Accessor<boolean>;
   canGoBack: Accessor<boolean>;
   canGoForward: Accessor<boolean>;
@@ -78,11 +81,11 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   const [displayQuery, setDisplayQuery] = createSignal("");
   const [suggestionsMotion, setSuggestionsMotion] = createSignal<"open" | "closing">("open");
 
-  const googleSearchUrl = (query: string) =>
-    `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+  const engineSearchUrl = (query: string) =>
+    formatSearchUrl(bridge.searchEngine(), query);
 
   // Merge ranked local results + optional web suggestions + explicit search row,
-  // capped at 6 total rows (5 suggestions + final Search Google row).
+  // capped at 6 total rows (5 suggestions + final search row).
   const composedSuggestions = createMemo<SuggestionItem[]>(() => {
     const q = bridge.suggestQuery().trim();
     if (!q) return [];
@@ -103,14 +106,14 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
       if (!trimmed || seen.has(key)) continue;
       seen.add(key);
       out.push({
-        url: googleSearchUrl(trimmed),
+        url: engineSearchUrl(trimmed),
         title: trimmed,
         kind: "web",
         query: trimmed,
       });
     }
     out.push({
-      url: googleSearchUrl(q),
+      url: engineSearchUrl(q),
       title: q,
       kind: "search",
       query: q,
@@ -191,6 +194,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
       opening: suggestionsMotion() === "open",
       closing: suggestionsMotion() === "closing",
       height: Math.min(count * 40 + 8, 248),
+      engine_name: bridge.searchEngine().name,
     });
   });
 
@@ -387,6 +391,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
 
       <NavBar
         verticalTabs={bridge.verticalTabs()}
+        searchEngineName={bridge.searchEngine().name}
         onMinimize={() => postIpc({ type: "win_minimize" })}
         onMaximize={() => postIpc({ type: "win_maximize" })}
         onCloseWindow={() => postIpc({ type: "win_close" })}

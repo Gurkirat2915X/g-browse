@@ -1,7 +1,7 @@
 {
   "name": "g-browse-ui",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "scripts": {
     "build:toolbar": "vite build --mode toolbar",
@@ -14,7 +14,9 @@
     "build:suggestions": "vite build --mode suggestions",
     "build:sidebar": "vite build --mode sidebar",
     "build:island": "vite build --mode island",
-    "build": "bun run build:toolbar && bun run build:home && bun run build:gshield && bun run build:downloads && bun run build:settings && bun run build:permission && bun run build:site-menu && bun run build:suggestions && bun run build:sidebar && bun run build:island",
+    "build:context-menu": "vite build --mode context-menu",
+    "build:tab-search": "vite build --mode tab-search",
+    "build": "bun run build:toolbar && bun run build:home && bun run build:gshield && bun run build:downloads && bun run build:settings && bun run build:permission && bun run build:site-menu && bun run build:suggestions && bun run build:sidebar && bun run build:island && bun run build:context-menu && bun run build:tab-search",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

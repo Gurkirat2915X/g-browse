@@ -1,3 +1,4 @@
+﻿import "./theme";
 import { createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { Sidebar } from "./components/Sidebar";
@@ -99,6 +100,20 @@ function SidebarRoot() {
     />
   );
 }
+
+window.addEventListener("keydown", (e) => {
+  if (!e.isTrusted) return;
+  if (e.ctrlKey && e.shiftKey && !e.altKey) {
+    const key = e.key.toLowerCase();
+    if (key === "a") {
+      e.preventDefault();
+      postIpc({ type: "open_tab_search" });
+    } else if (key === "delete") {
+      e.preventDefault();
+      postIpc({ type: "open_clear_data" });
+    }
+  }
+});
 
 const root = document.getElementById("root");
 if (root) {

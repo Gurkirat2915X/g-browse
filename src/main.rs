@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appearance;
 mod audio_meter;
+mod clipboard;
+mod dns;
 mod downloads;
 mod gshield;
 mod media;
 mod permissions;
+mod privacy_shield;
+mod search;
 mod storage;
 mod tabs;
 mod updater;
@@ -18,17 +23,21 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tao::{
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Fullscreen, Icon, WindowBuilder},
 };
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
+use appearance::{AppearanceMode, ColorTheme};
 use audio_meter::{AudioMeter, BAND_COUNT};
-use downloads::{DownloadManager, DownloadOps, reveal_in_explorer};
+use dns::DnsMode;
+use downloads::{DownloadManager, DownloadOps, DownloadPrefs, reveal_in_explorer};
 use gshield::GShieldEngine;
 use media::{MediaCommand, MediaController};
 use permissions::{PermissionBroker, PermissionDecision};
+use privacy_shield::FingerprintMode;
+use search::SearchEngine;
 use storage::{
     HOME_SENTINEL, SETTINGS_SENTINEL, Storage, downloads_dir, home_page_url, is_home_url,
     is_settings_url, profile_dir, settings_page_url,
@@ -49,6 +58,10 @@ const PERMISSION_POPUP_HEIGHT: f64 = 212.0;
 const SITE_MENU_POPUP_WIDTH: f64 = 368.0;
 const SITE_MENU_POPUP_HEIGHT: f64 = 380.0;
 const SUGGESTIONS_POPUP_MAX_HEIGHT: f64 = 248.0;
+const CONTEXT_MENU_WIDTH: f64 = 244.0;
+const CONTEXT_MENU_MAX_HEIGHT: f64 = 460.0;
+const TAB_SEARCH_WIDTH: f64 = 560.0;
+const TAB_SEARCH_HEIGHT: f64 = 420.0;
 const SIDEBAR_WIDTH_FULL: f64 = 220.0;
 const SIDEBAR_WIDTH_RAIL: f64 = 52.0;
 // Material 3 Expressive spatial springs (mirrors ui/src/motion.ts):
@@ -162,6 +175,8 @@ pub enum PopupKind {
     Island,
     SiteMenu,
     Permission,
+    ContextMenu,
+    TabSearch,
 }
 
 fn suggestions_popup_rect(
@@ -215,12 +230,17 @@ fn site_menu_payload(
     let origin = permissions::parse_origin(&active.url)?;
     let host = permissions::host_from_origin(&origin);
     let secure = origin.starts_with("https://");
+    let fingerprint_mode = storage.fingerprint_mode();
     let payload = serde_json::json!({
         "origin": origin,
         "host": host,
         "secure": secure,
         "incognito": incognito,
         "permissions": storage.origin_permissions_json(&origin),
+        "fingerprint_enabled": fingerprint_mode != FingerprintMode::Off,
+        "fingerprint_protected": fingerprint_mode != FingerprintMode::Off
+            && storage.fingerprint_allowed_for(&origin),
+        "fingerprint_mode": fingerprint_mode.as_str(),
     });
     Some((origin, payload))
 }
@@ -249,49 +269,18 @@ fn push_site_menu(
     Some(origin)
 }
 
+#[cfg(test)]
 fn percent_encode_query(input: &str) -> String {
-    let mut out = String::new();
-    for b in input.as_bytes() {
-        match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    search::percent_encode_query(input)
 }
 
 fn parse_web_suggestions(raw: &[u8]) -> Vec<String> {
-    let Ok(Value::Array(root)) = serde_json::from_slice::<Value>(raw) else {
-        return Vec::new();
-    };
-    let Some(list) = root.get(1).and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = Vec::new();
-    for item in list {
-        let Some(s) = item.as_str() else {
-            continue;
-        };
-        let s = s.trim();
-        if s.is_empty() || s.len() > 120 || out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
-            continue;
-        }
-        out.push(s.to_string());
-        if out.len() >= 8 {
-            break;
-        }
-    }
-    out
+    search::parse_suggestions(raw)
 }
 
-fn fetch_web_suggestions(query: &str) -> Option<Vec<String>> {
-    let url = format!(
-        "https://suggestqueries.google.com/complete/search?client=firefox&hl=en&q={}",
-        percent_encode_query(query)
-    );
+fn fetch_web_suggestions(query: &str, engine: &SearchEngine) -> Option<Vec<String>> {
+    let template = engine.suggest_url.as_deref()?;
+    let url = search::fmt_template(template, query);
     let (code, bytes) = updater::http_get_bytes(&url, 5).ok()?;
     if !(200..300).contains(&code) {
         return None;
@@ -411,6 +400,10 @@ pub enum UserEvent {
     },
     OpenInNewTab(String),
     PermissionRequested,
+    ContextMenuRequested {
+        tab_id: u64,
+        data: Value,
+    },
     PopupHide {
         kind: PopupKind,
         token: u64,
@@ -431,7 +424,6 @@ pub enum UserEvent {
     },
     UpdateCheckResult(UpdateStatus),
     UpdateInstalled,
-    WhatsNewUpdated,
     WebSuggestions {
         query: String,
         items: Vec<String>,
@@ -442,7 +434,12 @@ pub enum UserEvent {
     AudioBands([f32; BAND_COUNT]),
 }
 
-fn normalize_url(input: &str, home_file_url: &str, settings_file_url: &str) -> String {
+fn normalize_url_with_engine(
+    input: &str,
+    home_file_url: &str,
+    settings_file_url: &str,
+    engine: &SearchEngine,
+) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(HOME_SENTINEL) {
         return home_file_url.to_string();
@@ -466,18 +463,17 @@ fn normalize_url(input: &str, home_file_url: &str, settings_file_url: &str) -> S
         return format!("https://{trimmed}");
     }
 
-    let query: String = trimmed
-        .bytes()
-        .map(|b| match b {
-            b' ' => "+".to_string(),
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect();
+    search::search_url_for(engine, trimmed)
+}
 
-    format!("https://www.google.com/search?q={query}")
+#[cfg(test)]
+fn normalize_url(input: &str, home_file_url: &str, settings_file_url: &str) -> String {
+    normalize_url_with_engine(
+        input,
+        home_file_url,
+        settings_file_url,
+        &search::default_google(),
+    )
 }
 
 fn is_http_url(url: &str) -> bool {
@@ -665,6 +661,11 @@ fn sync_toolbar(
         "window.__gbrowseSetVerticalTabs && window.__gbrowseSetVerticalTabs({});\n",
         storage.vertical_tabs_enabled()
     ));
+    if let Ok(engine_json) = serde_json::to_string(&search::to_json(&storage.search_engine())) {
+        script.push_str(&format!(
+            "window.__gbrowseSetSearchEngine && window.__gbrowseSetSearchEngine({engine_json});\n"
+        ));
+    }
     let mut popup_script: Option<String> = None;
     if let Some(active) = manager.active_tab() {
         let on_home = is_home_url(&active.url, home_file_url);
@@ -740,6 +741,17 @@ fn push_settings_data(
     gshield: &GShieldEngine,
     settings_file_url: &str,
 ) {
+    let mut appearance_json = appearance::settings_json(storage.theme_state());
+    if let Some(obj) = appearance_json.as_object_mut() {
+        obj.insert(
+            "home_background".to_string(),
+            json!(storage.home_background_url()),
+        );
+        obj.insert(
+            "home_background_preview".to_string(),
+            json!(storage.home_background_preview_data_url()),
+        );
+    }
     let payload = json!({
         "version": CURRENT_VERSION,
         "gshield_enabled": gshield.is_global_enabled(),
@@ -747,10 +759,18 @@ fn push_settings_data(
         "bookmarks": storage.bookmarks_json(),
         "permissions": storage.permissions_json(),
         "gshield_rules": gshield.rules_count(),
-        "downloads_dir": downloads_dir().to_string_lossy(),
+        "downloads_dir": storage.download_folder().to_string_lossy(),
+        "downloads": storage.downloads_settings_json(),
         "search_suggestions": storage.search_suggestions_enabled(),
         "vertical_tabs": storage.vertical_tabs_enabled(),
         "vertical_tabs_auto_collapse": storage.vertical_tabs_auto_collapse(),
+        "search": storage.search_settings_json(),
+        "appearance": appearance_json,
+        "fingerprint": {
+            "mode": storage.fingerprint_mode().as_str(),
+            "exceptions": storage.fingerprint_exceptions(),
+        },
+        "dns": dns::settings_json(storage.dns_settings()),
     });
     let Ok(encoded) = serde_json::to_string(&payload) else {
         return;
@@ -878,9 +898,150 @@ fn sync_media_controller(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn clear_webview_data_scope(manager: &TabManager, cookies: bool, cache: bool, since: Option<u64>) {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    let Some(wv) = manager.tabs.iter().find_map(|t| t.webview.as_ref()) else {
+        return;
+    };
+    let Ok(core13) = wv.webview().cast::<ICoreWebView2_13>() else {
+        return;
+    };
+    let Ok(profile) = (unsafe { core13.Profile() }) else {
+        return;
+    };
+    let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
+        return;
+    };
+    let mut kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(0);
+    if cookies {
+        kinds = kinds
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_WEB_SQL
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_FILE_SYSTEMS;
+    }
+    if cache {
+        kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE;
+    }
+    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
+    unsafe {
+        if let Some(cutoff) = since {
+            let end = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let _ =
+                profile2.ClearBrowsingDataInTimeRange(kinds, cutoff as f64, end + 1.0, &handler);
+        } else {
+            let _ = profile2.ClearBrowsingData(kinds, &handler);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn clear_webview_data_scope(
+    _manager: &TabManager,
+    _cookies: bool,
+    _cache: bool,
+    _since: Option<u64>,
+) {
+}
+
+fn save_image_with_dialog(
+    window: &tao::window::Window,
+    image_url: &str,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        let raw_name = image_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(image_url)
+            .rsplit('/')
+            .next()
+            .unwrap_or("image");
+        let decoded = raw_name.replace("%20", " ");
+        let filename = if decoded.is_empty() || !decoded.contains('.') {
+            format!(
+                "{}.img",
+                if decoded.is_empty() {
+                    "image"
+                } else {
+                    &decoded
+                }
+            )
+        } else {
+            decoded
+        };
+        let start_dir = downloads_dir();
+        let _ = std::fs::create_dir_all(&start_dir);
+        let Some(path) = downloads::pick_save_path(window.hwnd(), &filename, &start_dir) else {
+            return;
+        };
+        let url = image_url.to_string();
+        let id = downloads::next_download_id();
+        let saved_path = path.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut total = 0u64;
+            let state = match ureq::get(&url).call() {
+                Ok(resp) => {
+                    let mut reader = resp.into_reader();
+                    let mut bytes = Vec::new();
+                    let ok = reader
+                        .by_ref()
+                        .take(50 * 1024 * 1024)
+                        .read_to_end(&mut bytes)
+                        .is_ok();
+                    if ok && std::fs::write(&saved_path, &bytes).is_ok() {
+                        total = bytes.len() as u64;
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                }
+                Err(_) => "failed",
+            };
+            let _ = proxy.send_event(UserEvent::DownloadStarted {
+                id,
+                path: saved_path.clone(),
+                total_bytes: total,
+            });
+            let _ = proxy.send_event(UserEvent::DownloadFinished { id, state });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, image_url, proxy);
+    }
+}
+
 fn main() -> wry::Result<()> {
     updater::cleanup_old_binary();
-    let incognito = std::env::args().any(|a| a == "--incognito");
+    let args: Vec<String> = std::env::args().collect();
+    let incognito = args.iter().any(|a| a == "--incognito");
+    let initial_open_url = args
+        .windows(2)
+        .find(|w| w[0] == "--open-url")
+        .and_then(|w| w.get(1).cloned())
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    // Load preferences before creating any WebView so the theme, search engine
+    // and DNS launch flags apply to the very first shell/content WebView.
+    let mut storage = Storage::load(incognito);
+    appearance::set_active_theme(storage.theme_state());
+    appearance::set_active_home_background(storage.home_background_url());
+    dns::set_active(storage.dns_settings());
+    search::set_active(storage.search_engine());
     let mut staged_update_tag: Option<String> = None;
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -889,7 +1050,6 @@ fn main() -> wry::Result<()> {
     // Both checks are throttled to once every 24 hours and never run in Incognito.
     if !incognito {
         updater::check_and_stage_update_async(proxy.clone(), false, true);
-        whats_new::refresh_async(proxy.clone(), true);
     }
 
     let icon_bytes: &[u8] = if incognito {
@@ -1041,6 +1201,7 @@ fn main() -> wry::Result<()> {
     let mut site_menu_popup_open = false;
     let mut site_menu_anchor_left: f64 = 300.0;
     let mut pending_settings_section: Option<&'static str> = None;
+    let mut pending_open_clear_data = false;
 
     // Floating address-bar suggestions overlay (anchored under the toolbar,
     // layered over the webpage just like G-Shield / media popups).
@@ -1087,6 +1248,50 @@ fn main() -> wry::Result<()> {
     .build_as_child(&window)?;
     let _ = island_popup.set_visible(false);
     let mut island_popup_open = false;
+
+    // Floating page context menu popup.
+    let context_menu_popup_proxy = proxy.clone();
+    let context_menu_popup = tabs::debug_port_builder(
+        tabs::with_system_theme(WebViewBuilder::new(), incognito),
+        "GBROWSE_SHELL_DEBUG_PORT",
+    )
+    .with_html(include_str!("../ui/dist/context-menu.html"))
+    .with_bounds(Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(CONTEXT_MENU_WIDTH, CONTEXT_MENU_MAX_HEIGHT).into(),
+    })
+    .with_ipc_handler(move |req| {
+        let _ = context_menu_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+    })
+    .build_as_child(&window)?;
+    let _ = context_menu_popup.set_visible(false);
+    let mut context_menu_popup_open = false;
+    let mut context_menu_close_token: u64 = 0;
+    let mut context_menu_data = Value::Null;
+    let mut context_menu_x: f64 = 0.0;
+    let mut context_menu_y: f64 = 0.0;
+    let mut context_menu_height: f64 = 300.0;
+
+    // Tab search / recently closed overlay.
+    let tab_search_popup_proxy = proxy.clone();
+    let tab_search_popup = tabs::debug_port_builder(
+        tabs::with_system_theme(WebViewBuilder::new(), incognito),
+        "GBROWSE_SHELL_DEBUG_PORT",
+    )
+    .with_html(include_str!("../ui/dist/tab-search.html"))
+    .with_bounds(Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(TAB_SEARCH_WIDTH, TAB_SEARCH_HEIGHT).into(),
+    })
+    .with_ipc_handler(move |req| {
+        let _ = tab_search_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+    })
+    .build_as_child(&window)?;
+    let _ = tab_search_popup.set_visible(false);
+    let mut tab_search_popup_open = false;
+    let mut tab_search_close_token: u64 = 0;
+    let mut tab_search_height: f64 = TAB_SEARCH_HEIGHT;
+
     let mut last_suggest_query: Option<String> = None;
 
     let sync_now_playing = |toolbar: &WebView,
@@ -1135,7 +1340,7 @@ fn main() -> wry::Result<()> {
 
     let mut download_manager = DownloadManager::new();
     let download_ops = DownloadOps::default();
-    let last_download_dir = Arc::new(Mutex::new(downloads_dir()));
+    let download_prefs = Arc::new(Mutex::new(DownloadPrefs::from_storage(&storage)));
     let sync_downloads = |toolbar: &WebView, popup: &WebView, dm: &DownloadManager| {
         if let Ok(encoded) = serde_json::to_string(&dm.to_json()) {
             let _ = popup.evaluate_script(&format!("window.__gbrowseSetDownloads({encoded});"));
@@ -1174,8 +1379,8 @@ fn main() -> wry::Result<()> {
     // Initialize G-Shield (3-layer ad & tracker blocker)
     let gshield = GShieldEngine::load(incognito, proxy.clone());
 
-    // Load session, history & bookmarks (debounced saves for smooth browsing; skipped in Incognito)
-    let mut storage = Storage::load(incognito);
+    // Apply startup appearance state to the native window now that prefs are loaded.
+    tabs::apply_window_bg_brush(&window, incognito);
     if storage.vertical_tabs_enabled() {
         current_toolbar_height = VERTICAL_TOOLBAR_HEIGHT;
         let _ = toolbar.set_bounds(toolbar_rect(initial_size.width, current_toolbar_height));
@@ -1190,6 +1395,9 @@ fn main() -> wry::Result<()> {
 
     // Restore tabs lazily in normal mode; start fresh in Incognito.
     let mut manager = TabManager::new();
+    if !incognito {
+        manager.closed_tabs = storage.recently_closed();
+    }
     let initial_active = if incognito {
         manager.add_lazy_tab(home_url.clone(), "G-browse Incognito".to_string());
         0
@@ -1225,6 +1433,13 @@ fn main() -> wry::Result<()> {
         }
         active
     };
+    let initial_active = if let Some(url) = initial_open_url {
+        let idx = manager.tabs.len();
+        manager.add_lazy_tab(url, "New Tab".to_string());
+        idx
+    } else {
+        initial_active
+    };
     let initial_sidebar_width = sidebar_resting_width(&storage);
     let bounds = content_rect(
         initial_size.width,
@@ -1238,11 +1453,13 @@ fn main() -> wry::Result<()> {
         &mut web_context,
         &proxy,
         &gshield,
-        &last_download_dir,
+        &download_prefs,
         &download_ops,
         &permission_store,
         &permission_broker,
         incognito,
+        storage.fingerprint_mode(),
+        &storage.fingerprint_exceptions(),
         bounds,
     )?;
 
@@ -1268,6 +1485,7 @@ fn main() -> wry::Result<()> {
         .build_as_child(&window)?;
     let _ = sidebar.set_visible(storage.vertical_tabs_enabled());
     let mut sidebar_hovered = false;
+    let mut last_system_dark = appearance::detect_system_dark();
     let mut sidebar_spring = SidebarSpring::new(sidebar_current_width(&storage, false));
     let mut sidebar_anim_id: u64 = 0;
     let mut sidebar_anim_cancel: Option<Arc<AtomicBool>> = None;
@@ -1295,7 +1513,11 @@ fn main() -> wry::Result<()> {
     );
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        *control_flow = if storage.appearance_mode() == AppearanceMode::System {
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(2))
+        } else {
+            ControlFlow::Wait
+        };
 
         let window_logical = || window.inner_size().to_logical::<f64>(window.scale_factor());
         let apply_layout = |toolbar: &WebView,
@@ -1503,6 +1725,86 @@ fn main() -> wry::Result<()> {
                 }
             }};
         }
+        macro_rules! hide_context_menu {
+            () => {{
+                if context_menu_popup_open {
+                    context_menu_close_token = context_menu_close_token.wrapping_add(1);
+                    context_menu_popup_open = false;
+                    let _ = context_menu_popup.set_visible(false);
+                }
+            }};
+        }
+        macro_rules! hide_tab_search {
+            () => {{
+                if tab_search_popup_open {
+                    tab_search_close_token = tab_search_close_token.wrapping_add(1);
+                    tab_search_popup_open = false;
+                    let _ = tab_search_popup.set_visible(false);
+                }
+            }};
+        }
+
+        macro_rules! refresh_theme_all {
+            () => {{
+                let state = storage.theme_state();
+                appearance::set_active_theme(state);
+                tabs::apply_window_bg_brush(&window, incognito);
+                let script = appearance::update_script(state);
+                for wv in [
+                    &toolbar,
+                    &gshield_popup,
+                    &downloads_popup,
+                    &permission_popup,
+                    &site_menu_popup,
+                    &suggestions_popup,
+                    &island_popup,
+                    &sidebar,
+                    &context_menu_popup,
+                    &tab_search_popup,
+                ] {
+                    let _ = wv.evaluate_script(&script);
+                }
+                for tab in &manager.tabs {
+                    if let Some(wv) = &tab.webview {
+                        tabs::apply_webview_theme(wv, state);
+                    }
+                }
+                if let Some(sp) = &splash {
+                    let _ = sp.evaluate_script(&script);
+                }
+            }};
+        }
+
+        macro_rules! refresh_privacy_all {
+            () => {{
+                let mode = storage.fingerprint_mode();
+                let exceptions = storage.fingerprint_exceptions();
+                for tab in &manager.tabs {
+                    if let Some(wv) = &tab.webview {
+                        privacy_shield::push_config(wv, mode, &exceptions);
+                    }
+                }
+            }};
+        }
+
+        macro_rules! push_search_engine_pages {
+            () => {{
+                search::set_active(storage.search_engine());
+                if let Ok(encoded) = serde_json::to_string(&search::to_json(&storage.search_engine())) {
+                    let script = format!(
+                        "window.__gbrowseSetSearchEngine && window.__gbrowseSetSearchEngine({encoded});"
+                    );
+                    for tab in &manager.tabs {
+                        if (is_home_url(&tab.url, &home_url)
+                            || is_settings_url(&tab.url, &settings_url))
+                            && let Some(wv) = &tab.webview
+                        {
+                            let _ = wv.evaluate_script(&script);
+                        }
+                    }
+                }
+            }};
+        }
 
         macro_rules! refresh_site_menu {
             () => {{
@@ -1573,6 +1875,8 @@ fn main() -> wry::Result<()> {
                 let idx = $idx;
                 hide_site_menu!();
                 hide_suggestions_popup!();
+                hide_context_menu!();
+                hide_tab_search!();
                 let bounds = if is_fullscreen {
                     let phys = window.inner_size();
                     Rect {
@@ -1594,11 +1898,13 @@ fn main() -> wry::Result<()> {
                     &mut web_context,
                     &proxy,
                     &gshield,
-                    &last_download_dir,
+                    &download_prefs,
                     &download_ops,
                     &permission_store,
                     &permission_broker,
                     incognito,
+                    storage.fingerprint_mode(),
+                    &storage.fingerprint_exceptions(),
                     bounds,
                 );
                 if is_fullscreen {
@@ -1688,13 +1994,86 @@ fn main() -> wry::Result<()> {
                 } else {
                     let _ = manager.close_at(idx);
                 }
+                if !incognito {
+                    storage.save_recently_closed(&manager.closed_tabs);
+                }
                 activate_and_sync!(manager.active_index, save: true, focus_url: false);
             }
             "reopen_tab" => {
-                if let Some(saved) = manager.closed_tabs.pop() {
-                    let idx = manager.tabs.len();
-                    manager.add_lazy_tab(saved.url, saved.title);
+                let stack_len = manager.closed_tabs.len();
+                if stack_len > 0
+                    && let Some(idx) = manager.restore_closed(stack_len - 1)
+                {
+                    if !incognito {
+                        storage.save_recently_closed(&manager.closed_tabs);
+                    }
                     activate_and_sync!(idx, save: true, focus_url: false);
+                }
+            }
+            "open_tab_search" => {
+                let sz = window_logical();
+                let resting = sidebar_resting_width(&storage);
+                let payload = json!({
+                    "tabs": manager.tabs_json().get("tabs").cloned().unwrap_or_else(|| json!([])),
+                    "active_id": manager.active_tab().map(|t| t.id).unwrap_or(0),
+                    "closed": manager.closed_tabs_json(),
+                });
+                if let Ok(encoded) = serde_json::to_string(&payload) {
+                    let _ = tab_search_popup.evaluate_script(&format!(
+                        "window.__gbrowseSetTabSearch && window.__gbrowseSetTabSearch({encoded});"
+                    ));
+                }
+                let width = TAB_SEARCH_WIDTH.min((sz.width - resting - 16.0).max(240.0));
+                let x = resting + ((sz.width - resting - width) / 2.0).max(8.0);
+                let y = current_toolbar_height + 36.0;
+                let _ = tab_search_popup.set_bounds(Rect {
+                    position: LogicalPosition::new(x, y).into(),
+                    size: LogicalSize::new(width, tab_search_height).into(),
+                });
+                hide_context_menu!();
+                tab_search_close_token = tab_search_close_token.wrapping_add(1);
+                tab_search_popup_open = true;
+                let _ = tab_search_popup.set_visible(true);
+                tabs::bring_to_front(&tab_search_popup);
+                let _ = tab_search_popup.focus();
+            }
+            "open_clear_data" => {
+                hide_tab_search!();
+                hide_context_menu!();
+                let existing = manager
+                    .tabs
+                    .iter()
+                    .position(|t| is_settings_url(&t.url, &settings_url));
+                let existing_ready = existing
+                    .and_then(|idx| manager.tabs.get(idx))
+                    .is_some_and(|t| t.webview.is_some());
+                let idx = if let Some(existing) = existing {
+                    existing
+                } else {
+                    let i = manager.tabs.len();
+                    manager.add_lazy_tab(
+                        settings_url.clone(),
+                        "Settings - G-browse".to_string(),
+                    );
+                    i
+                };
+                activate_and_sync!(idx, save: false, focus_url: false);
+                session_dirty = true;
+                push_settings_data(&manager, &storage, &gshield, &settings_url);
+                if existing_ready {
+                    push_settings_section(&manager, &settings_url, "privacy");
+                    if let Some(wv) = manager
+                        .tabs
+                        .get(idx)
+                        .and_then(|t| t.webview.as_ref())
+                    {
+                        let _ = wv.evaluate_script(
+                            "window.__gbrowseOpenClearData && window.__gbrowseOpenClearData();",
+                        );
+                    }
+                } else {
+                    pending_settings_section = Some("privacy");
+                    pending_open_clear_data = true;
                 }
             }
             "next_tab" => {
@@ -1887,10 +2266,7 @@ fn main() -> wry::Result<()> {
                 push_settings_data(&manager, &storage, &gshield, &settings_url);
             }
             "open_downloads_folder" => {
-                let dir = last_download_dir
-                    .lock()
-                    .map(|p| p.clone())
-                    .unwrap_or_else(|_| downloads_dir());
+                let dir = storage.download_folder();
                 let _ = std::fs::create_dir_all(&dir);
                 #[cfg(target_os = "windows")]
                 {
@@ -1933,6 +2309,16 @@ fn main() -> wry::Result<()> {
         };
 
         match event {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                if storage.appearance_mode() == AppearanceMode::System {
+                    let dark = appearance::detect_system_dark();
+                    if dark != last_system_dark {
+                        last_system_dark = dark;
+                        refresh_theme_all!();
+                    }
+                }
+            }
+
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -2054,6 +2440,90 @@ fn main() -> wry::Result<()> {
                 refresh_permission_prompt!();
             }
 
+            Event::UserEvent(UserEvent::ContextMenuRequested { tab_id, data }) => {
+                let Some(active) = manager.active_tab() else {
+                    return;
+                };
+                if active.id != tab_id {
+                    return;
+                }
+                let selection = data
+                    .get("selection_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(500)
+                    .collect::<String>();
+                let link_url = data
+                    .get("link_url")
+                    .and_then(Value::as_str)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .unwrap_or("")
+                    .to_string();
+                let image_url = data
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .unwrap_or("")
+                    .to_string();
+                let is_editable = data
+                    .get("is_editable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let page_x = data.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                let page_y = data.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                let zoom = active.zoom;
+                let sz = window_logical();
+                let content_left = if is_fullscreen {
+                    0.0
+                } else {
+                    sidebar_resting_width(&storage)
+                };
+                let toolbar_top = if is_fullscreen {
+                    0.0
+                } else {
+                    current_toolbar_height
+                };
+                let px = content_left + page_x * zoom;
+                let py = toolbar_top + page_y * zoom;
+                let engine = storage.search_engine();
+                let payload = json!({
+                    "x": px,
+                    "y": py,
+                    "selection_text": selection,
+                    "link_url": link_url,
+                    "image_url": image_url,
+                    "is_editable": is_editable,
+                    "can_go_back": active.can_go_back,
+                    "can_go_forward": active.can_go_forward,
+                    "engine_name": engine.name,
+                    "search_url": engine.search_url,
+                    "incognito": incognito,
+                });
+                context_menu_data = payload.clone();
+                let menu_h = context_menu_height.clamp(120.0, CONTEXT_MENU_MAX_HEIGHT);
+                let max_x = (sz.width - CONTEXT_MENU_WIDTH - 6.0).max(6.0);
+                let max_y = (sz.height - menu_h - 6.0).max(6.0);
+                context_menu_x = px.clamp(6.0, max_x);
+                context_menu_y = py.clamp(6.0, max_y);
+                if let Ok(encoded) = serde_json::to_string(&payload) {
+                    let _ = context_menu_popup.evaluate_script(&format!(
+                        "window.__gbrowseSetContextMenu && window.__gbrowseSetContextMenu({encoded});"
+                    ));
+                }
+                let _ = context_menu_popup.set_bounds(Rect {
+                    position: LogicalPosition::new(context_menu_x, context_menu_y).into(),
+                    size: LogicalSize::new(CONTEXT_MENU_WIDTH, menu_h).into(),
+                });
+                hide_tab_search!();
+                context_menu_close_token = context_menu_close_token.wrapping_add(1);
+                context_menu_popup_open = true;
+                let _ = context_menu_popup.set_visible(true);
+                tabs::bring_to_front(&context_menu_popup);
+                let _ = context_menu_popup.focus();
+                show_popup_anim!(context_menu_popup);
+            }
+
             Event::UserEvent(UserEvent::ToolbarIpc(body)) => {
                 let Ok(value) = serde_json::from_str::<Value>(&body) else {
                     return;
@@ -2063,7 +2533,12 @@ fn main() -> wry::Result<()> {
                         if let Some(raw) = value.get("url").and_then(Value::as_str) {
                             hide_site_menu!();
                             hide_suggestions_popup!();
-                            let target = normalize_url(raw, &home_url, &settings_url);
+                            let target = normalize_url_with_engine(
+                                raw,
+                                &home_url,
+                                &settings_url,
+                                &storage.search_engine(),
+                            );
                             if let Some(id) = manager.active_tab().map(|t| t.id) {
                                 permission_broker.deny_tab(id);
                             }
@@ -2102,6 +2577,9 @@ fn main() -> wry::Result<()> {
                             } else {
                                 let _ = manager.close_at(idx);
                             }
+                            if !incognito {
+                                storage.save_recently_closed(&manager.closed_tabs);
+                            }
                             activate_and_sync!(manager.active_index, save: true, focus_url: false);
                         }
                     }
@@ -2135,13 +2613,16 @@ fn main() -> wry::Result<()> {
                         }
                         if !query.is_empty() && !incognito && storage.search_suggestions_enabled() {
                             let q = query.to_string();
+                            let engine = storage.search_engine();
                             let proxy = proxy.clone();
-                            std::thread::spawn(move || {
-                                if let Some(items) = fetch_web_suggestions(&q) {
-                                    let _ =
-                                        proxy.send_event(UserEvent::WebSuggestions { query: q, items });
-                                }
-                            });
+                            if engine.suggest_url.is_some() {
+                                std::thread::spawn(move || {
+                                    if let Some(items) = fetch_web_suggestions(&q, &engine) {
+                                        let _ =
+                                            proxy.send_event(UserEvent::WebSuggestions { query: q, items });
+                                    }
+                                });
+                            }
                         }
                     }
                     Some("suggestions_render") => {
@@ -2162,6 +2643,7 @@ fn main() -> wry::Result<()> {
                                 .unwrap_or(-1),
                             "opening": value.get("opening").and_then(Value::as_bool).unwrap_or(false),
                             "closing": closing,
+                            "engine_name": storage.search_engine().name,
                         });
                         if let Ok(encoded) = serde_json::to_string(&payload) {
                             last_suggestions_payload = Some(encoded.clone());
@@ -2492,6 +2974,32 @@ fn main() -> wry::Result<()> {
                             }
                         }
                     }
+                    Some("site_menu_set_fingerprint") => {
+                        if site_menu_popup_open
+                            && let Some((active_origin, _)) = site_menu_payload(
+                                &manager,
+                                &storage,
+                                &home_url,
+                                &settings_url,
+                                incognito,
+                            )
+                        {
+                            let origin = value
+                                .get("origin")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let protected = value
+                                .get("protected")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            if origin == active_origin {
+                                storage.set_fingerprint_allowed(origin, protected);
+                                refresh_privacy_all!();
+                                push_settings_data(&manager, &storage, &gshield, &settings_url);
+                                refresh_site_menu!();
+                            }
+                        }
+                    }
                     Some("request_site_menu") => {
                         refresh_site_menu!();
                     }
@@ -2644,6 +3152,282 @@ fn main() -> wry::Result<()> {
                             storage.set_search_suggestions(enabled);
                             push_settings_data(&manager, &storage, &gshield, &settings_url);
                         }
+                    }
+                    Some("set_search_engine") => {
+                        let id = value.get("id").and_then(Value::as_str).unwrap_or("");
+                        let custom = value.get("custom").and_then(Value::as_object).map(|obj| {
+                            (
+                                obj.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                                obj.get("search_url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                obj.get("suggest_url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                        });
+                        let result = storage.set_search_engine(id, custom);
+                        if let Ok(encoded) = serde_json::to_string(&result) {
+                            for tab in &manager.tabs {
+                                if is_settings_url(&tab.url, &settings_url)
+                                    && let Some(wv) = &tab.webview
+                                {
+                                    let _ = wv.evaluate_script(&format!(
+                                        "window.__gbrowseSearchEngineResult && window.__gbrowseSearchEngineResult({encoded});"
+                                    ));
+                                }
+                            }
+                        }
+                        if result.is_ok() {
+                            search::set_active(storage.search_engine());
+                            push_search_engine_pages!();
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                            sync_toolbar(
+                                &toolbar,
+                                &gshield_popup,
+                                &sidebar,
+                                &manager,
+                                &storage,
+                                &gshield,
+                                &home_url,
+                                &settings_url,
+                            );
+                        }
+                    }
+                    Some("set_appearance_mode") => {
+                        if let Some(mode) = value
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .and_then(AppearanceMode::from_str)
+                        {
+                            storage.set_appearance_mode(mode);
+                            if mode == AppearanceMode::System {
+                                last_system_dark = appearance::detect_system_dark();
+                            }
+                            refresh_theme_all!();
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("set_color_theme") => {
+                        if let Some(skin) = value
+                            .get("skin")
+                            .and_then(Value::as_str)
+                            .and_then(ColorTheme::from_str)
+                        {
+                            storage.set_color_theme(skin);
+                            refresh_theme_all!();
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("set_fingerprint_mode") => {
+                        if let Some(mode) = value
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .and_then(FingerprintMode::from_str)
+                        {
+                            storage.set_fingerprint_mode(mode);
+                            refresh_privacy_all!();
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                            refresh_site_menu!();
+                        }
+                    }
+                    Some("set_dns_settings") => {
+                        let mode = value
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .and_then(DnsMode::from_str)
+                            .unwrap_or(DnsMode::System);
+                        let provider =
+                            value.get("provider").and_then(Value::as_str).unwrap_or("cloudflare");
+                        let custom_url = value
+                            .get("custom_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let fallback = value
+                            .get("fallback")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let result = storage.set_dns_settings(mode, provider, custom_url, fallback);
+                        if let Ok(encoded) = serde_json::to_string(&json!({
+                            "ok": result.is_ok(),
+                            "error": result.err(),
+                        })) {
+                            for tab in &manager.tabs {
+                                if is_settings_url(&tab.url, &settings_url)
+                                    && let Some(wv) = &tab.webview
+                                {
+                                    let _ = wv.evaluate_script(&format!(
+                                        "window.__gbrowseDnsResult && window.__gbrowseDnsResult({encoded});"
+                                    ));
+                                }
+                            }
+                        }
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                    }
+                    Some("set_download_mode") => {
+                        if let Some(mode) = value
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .and_then(storage::DownloadMode::from_str)
+                        {
+                            storage.set_download_mode(mode);
+                            if let Ok(mut prefs) = download_prefs.lock() {
+                                prefs.update_from_storage(&storage);
+                            }
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("choose_download_folder") => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            use tao::platform::windows::WindowExtWindows;
+                            let initial = storage.download_folder();
+                            if let Some(path) = downloads::pick_folder_path(window.hwnd(), &initial)
+                            {
+                                storage.set_download_folder(Some(path));
+                                if let Ok(mut prefs) = download_prefs.lock() {
+                                    prefs.update_from_storage(&storage);
+                                }
+                            }
+                        }
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                    }
+                    Some("reset_download_folder") => {
+                        storage.set_download_folder(None);
+                        if let Ok(mut prefs) = download_prefs.lock() {
+                            prefs.update_from_storage(&storage);
+                        }
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                    }
+                    Some("restart_app") => {
+                        if !incognito {
+                            storage.save_session(&manager.saved_tabs(), manager.active_index);
+                        }
+                        if let Ok(exe) = std::env::current_exe() {
+                            let mut cmd = std::process::Command::new(exe);
+                            if incognito {
+                                cmd.arg("--incognito");
+                            }
+                            let _ = cmd.spawn();
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
+                    Some("choose_home_background") => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            use tao::platform::windows::WindowExtWindows;
+                            let start = storage::app_data_dir();
+                            let result = downloads::pick_image_path(window.hwnd(), &start)
+                                .map(|path| storage.set_home_background_from_path(&path))
+                                .unwrap_or(Ok(()));
+                            if result.is_ok() {
+                                appearance::set_active_home_background(
+                                    storage.home_background_url(),
+                                );
+                                refresh_theme_all!();
+                            }
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("clear_home_background") => {
+                        storage.clear_home_background();
+                        appearance::set_active_home_background(storage.home_background_url());
+                        refresh_theme_all!();
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                    }
+                    Some("clear_browsing_data") => {
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let range_secs = value
+                            .get("range_secs")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cutoff = if range_secs == 0 {
+                            0
+                        } else {
+                            now_secs.saturating_sub(range_secs)
+                        };
+                        let clear_history = value
+                            .get("history")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let clear_cookies = value
+                            .get("cookies")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let clear_cache = value
+                            .get("cache")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let clear_downloads = value
+                            .get("downloads")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let clear_permissions = value
+                            .get("permissions")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let mut cleared_history = 0usize;
+                        let mut cleared_permissions = 0usize;
+                        let mut cleared_downloads = 0usize;
+                        if clear_history {
+                            if !incognito {
+                                cleared_history = storage.clear_history_since(cutoff);
+                                storage.clear_recently_closed();
+                            }
+                            manager.closed_tabs.clear();
+                        }
+                        if clear_permissions {
+                            if incognito {
+                                let _ = storage.clear_permissions(false);
+                                cleared_permissions = 1;
+                            } else if storage.clear_permissions(true) {
+                                cleared_permissions = 1;
+                            }
+                        }
+                        if clear_downloads {
+                            cleared_downloads = download_manager.clear_history(cutoff);
+                            sync_downloads(&toolbar, &downloads_popup, &download_manager);
+                        }
+                        if clear_cookies || clear_cache {
+                            clear_webview_data_scope(
+                                &manager,
+                                clear_cookies,
+                                clear_cache,
+                                if range_secs == 0 { None } else { Some(cutoff) },
+                            );
+                        }
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        refresh_site_menu!();
+                        if let Ok(encoded) = serde_json::to_string(&json!({
+                            "ok": true,
+                            "history": cleared_history,
+                            "permissions": cleared_permissions,
+                            "downloads": cleared_downloads,
+                            "cookies": clear_cookies,
+                            "cache": clear_cache,
+                        })) {
+                            for tab in &manager.tabs {
+                                if is_settings_url(&tab.url, &settings_url)
+                                    && let Some(wv) = &tab.webview
+                                {
+                                    let _ = wv.evaluate_script(&format!(
+                                        "window.__gbrowseClearDataResult && window.__gbrowseClearDataResult({encoded});"
+                                    ));
+                                }
+                            }
+                        }
+                        let _ = toolbar.evaluate_script(
+                            "window.__gbrowseSetSuggestions && window.__gbrowseSetSuggestions([]);",
+                        );
                     }
                     Some("set_vertical_tabs") => {
                         if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
@@ -2916,6 +3700,18 @@ fn main() -> wry::Result<()> {
                         if let Some(section) = pending_settings_section.take() {
                             push_settings_section(&manager, &settings_url, section);
                         }
+                        if pending_open_clear_data {
+                            pending_open_clear_data = false;
+                            for tab in &manager.tabs {
+                                if is_settings_url(&tab.url, &settings_url)
+                                    && let Some(wv) = &tab.webview
+                                {
+                                    let _ = wv.evaluate_script(
+                                        "window.__gbrowseOpenClearData && window.__gbrowseOpenClearData();",
+                                    );
+                                }
+                            }
+                        }
                         if let Some(tag) = &staged_update_tag
                             && let Ok(encoded) =
                                 serde_json::to_string(&json!({ "status": "ready", "tag": tag }))
@@ -3066,6 +3862,182 @@ fn main() -> wry::Result<()> {
                     }
                     Some("win_drag") => {
                         let _ = window.drag_window();
+                    }
+                    Some("context_menu_close") => {
+                        hide_context_menu!();
+                    }
+                    Some("context_menu_resize") => {
+                        if let Some(h) = value.get("height").and_then(Value::as_f64) {
+                            context_menu_height = h.clamp(120.0, CONTEXT_MENU_MAX_HEIGHT);
+                            if context_menu_popup_open {
+                                let sz = window_logical();
+                                let max_x = (sz.width - CONTEXT_MENU_WIDTH - 6.0).max(6.0);
+                                let max_y = (sz.height - context_menu_height - 6.0).max(6.0);
+                                context_menu_x = context_menu_x.clamp(6.0, max_x);
+                                context_menu_y = context_menu_y.clamp(6.0, max_y);
+                                let _ = context_menu_popup.set_bounds(Rect {
+                                    position: LogicalPosition::new(context_menu_x, context_menu_y)
+                                        .into(),
+                                    size: LogicalSize::new(CONTEXT_MENU_WIDTH, context_menu_height)
+                                        .into(),
+                                });
+                            }
+                        }
+                    }
+                    Some("context_menu_action") => {
+                        let action = value
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        hide_context_menu!();
+                        let selection = context_menu_data
+                            .get("selection_text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let link_url = context_menu_data
+                            .get("link_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let image_url = context_menu_data
+                            .get("image_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        match action {
+                            "back" | "forward" | "reload" => {
+                                let js = match action {
+                                    "back" => "history.back()",
+                                    "forward" => "history.forward()",
+                                    _ => "location.reload()",
+                                };
+                                if let Some(wv) =
+                                    manager.active_tab().and_then(|t| t.webview.as_ref())
+                                {
+                                    let _ = wv.evaluate_script(js);
+                                }
+                            }
+                            "copy" => {
+                                if !selection.is_empty() {
+                                    let _ = clipboard::set_text(&selection);
+                                }
+                            }
+                            "cut" => {
+                                if !selection.is_empty() {
+                                    let _ = clipboard::set_text(&selection);
+                                }
+                                if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
+                                    let _ = wv.evaluate_script(
+                                        "window.__gbrowseCtxDelete && window.__gbrowseCtxDelete();",
+                                    );
+                                }
+                            }
+                            "paste" => {
+                                if let Some(text) = clipboard::get_text()
+                                    && let Ok(encoded) = serde_json::to_string(&text)
+                                    && let Some(wv) =
+                                        manager.active_tab().and_then(|t| t.webview.as_ref())
+                                {
+                                    let _ = wv.evaluate_script(&format!(
+                                        "window.__gbrowseCtxInsert && window.__gbrowseCtxInsert({encoded});"
+                                    ));
+                                }
+                            }
+                            "select_all" => {
+                                if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
+                                    let _ = wv.evaluate_script(
+                                        "window.__gbrowseCtxSelectAll && window.__gbrowseCtxSelectAll();",
+                                    );
+                                }
+                            }
+                            "search" => {
+                                let q = selection.trim();
+                                if !q.is_empty() {
+                                    let url = search::search_url_for(&storage.search_engine(), q);
+                                    let idx = manager.tabs.len();
+                                    manager.add_lazy_tab(url, "New Tab".to_string());
+                                    activate_and_sync!(idx, save: true, focus_url: false);
+                                }
+                            }
+                            "open_link_new_tab" => {
+                                if !link_url.is_empty() {
+                                    let idx = manager.tabs.len();
+                                    manager.add_lazy_tab(link_url, "New Tab".to_string());
+                                    activate_and_sync!(idx, save: true, focus_url: false);
+                                }
+                            }
+                            "open_link_new_window" => {
+                                if !link_url.is_empty()
+                                    && let Ok(exe) = std::env::current_exe()
+                                {
+                                    let mut cmd = std::process::Command::new(exe);
+                                    if incognito {
+                                        cmd.arg("--incognito");
+                                    }
+                                    let _ = cmd.arg("--open-url").arg(&link_url).spawn();
+                                }
+                            }
+                            "copy_link" => {
+                                if !link_url.is_empty() {
+                                    let _ = clipboard::set_text(&link_url);
+                                }
+                            }
+                            "open_image_new_tab" => {
+                                if !image_url.is_empty() {
+                                    let idx = manager.tabs.len();
+                                    manager.add_lazy_tab(image_url, "New Tab".to_string());
+                                    activate_and_sync!(idx, save: true, focus_url: false);
+                                }
+                            }
+                            "copy_image" => {
+                                if !image_url.is_empty() {
+                                    let _ = clipboard::set_text(&image_url);
+                                }
+                            }
+                            "save_image" if !image_url.is_empty() => {
+                                save_image_with_dialog(&window, &image_url, proxy.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("tab_search_close") => {
+                        hide_tab_search!();
+                    }
+                    Some("tab_search_resize") => {
+                        if let Some(h) = value.get("height").and_then(Value::as_f64) {
+                            tab_search_height = h.clamp(160.0, 560.0);
+                            if tab_search_popup_open {
+                                let sz = window_logical();
+                                let resting = sidebar_resting_width(&storage);
+                                let width = TAB_SEARCH_WIDTH.min((sz.width - resting - 16.0).max(240.0));
+                                let x = resting + ((sz.width - resting - width) / 2.0).max(8.0);
+                                let y = current_toolbar_height + 36.0;
+                                let _ = tab_search_popup.set_bounds(Rect {
+                                    position: LogicalPosition::new(x, y).into(),
+                                    size: LogicalSize::new(width, tab_search_height).into(),
+                                });
+                            }
+                        }
+                    }
+                    Some("tab_search_pick") => {
+                        let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+                        if kind == "tab" {
+                            if let Some(id) = value.get("id").and_then(Value::as_u64)
+                                && let Some(idx) = manager.find_index_by_id(id)
+                            {
+                                activate_and_sync!(idx, save: true, focus_url: false);
+                            }
+                        } else if kind == "closed"
+                            && let Some(stack_index) =
+                                value.get("stack_index").and_then(Value::as_u64).map(|i| i as usize)
+                            && let Some(idx) = manager.restore_closed(stack_index)
+                        {
+                            if !incognito {
+                                storage.save_recently_closed(&manager.closed_tabs);
+                            }
+                            activate_and_sync!(idx, save: true, focus_url: false);
+                        }
                     }
                     Some(other) => handle_action(other),
                     None => {}
@@ -3396,10 +4368,6 @@ fn main() -> wry::Result<()> {
                 }
             }
 
-            Event::UserEvent(UserEvent::WhatsNewUpdated) => {
-                push_whats_new(&manager, &settings_url);
-            }
-
             Event::UserEvent(UserEvent::WebSuggestions { query, items }) => {
                 if !incognito
                     && storage.search_suggestions_enabled()
@@ -3546,6 +4514,8 @@ fn main() -> wry::Result<()> {
                 hide_island_popup!();
                 hide_site_menu!();
                 hide_suggestions_popup!();
+                hide_context_menu!();
+                hide_tab_search!();
             }
 
             Event::UserEvent(UserEvent::PopupHide { kind, token }) => match kind {
@@ -3572,6 +4542,16 @@ fn main() -> wry::Result<()> {
                 PopupKind::Permission => {
                     if !permission_popup_open && token == permission_close_token {
                         let _ = permission_popup.set_visible(false);
+                    }
+                }
+                PopupKind::ContextMenu => {
+                    if !context_menu_popup_open && token == context_menu_close_token {
+                        let _ = context_menu_popup.set_visible(false);
+                    }
+                }
+                PopupKind::TabSearch => {
+                    if !tab_search_popup_open && token == tab_search_close_token {
+                        let _ = tab_search_popup.set_visible(false);
                     }
                 }
             },

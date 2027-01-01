@@ -11,6 +11,7 @@ interface SuggestionsProps {
   items: SuggestionItem[];
   selectedIndex: number;
   query: string;
+  engineName?: string;
   onPick: (url: string) => void;
   onHover: (index: number) => void;
   onDelete: (item: SuggestionItem) => void;
@@ -28,9 +29,9 @@ function timeAgo(ts: number): string {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-function metadataFor(item: SuggestionItem): string {
+function metadataFor(item: SuggestionItem, engineName: string): string {
   if (item.kind === "search") return "Search the web";
-  if (item.kind === "web") return "Google suggestion";
+  if (item.kind === "web") return `${engineName} suggestion`;
   const parts: string[] = [];
   if (item.kind === "bookmark" || item.bookmarked) parts.push("Bookmark");
   const visits = item.visits ?? 0;
@@ -115,15 +116,12 @@ function TypeIcon(props: { kind: SuggestionItem["kind"]; bookmarked?: boolean })
   );
 }
 
-function displayTitle(item: SuggestionItem): string {
-  if (item.kind === "search") return `Search Google for “${item.title}”`;
+function displayTitle(item: SuggestionItem, engineName: string): string {
+  if (item.kind === "search") return `Search ${engineName} for "${item.title}"`;
   return item.title || item.url;
 }
 
 function displayUrl(item: SuggestionItem): string {
-  if (item.kind === "search" || item.kind === "web") {
-    return `https://www.google.com/search?q=${encodeURIComponent(item.query ?? item.title)}`;
-  }
   return item.url;
 }
 
@@ -170,10 +168,13 @@ export function Suggestions(props: SuggestionsProps) {
               <div class="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
                 <div class="flex min-w-0 items-center gap-2">
                   <span class="truncate text-[12px] font-medium text-text">
-                    <Highlight text={displayTitle(item)} query={props.query} />
+                    <Highlight
+                      text={displayTitle(item, props.engineName || "Google")}
+                      query={props.query}
+                    />
                   </span>
                   <span class="ml-auto shrink-0 text-[10px] tabular-nums text-text-dim">
-                    {metadataFor(item)}
+                    {metadataFor(item, props.engineName || "Google")}
                   </span>
                 </div>
                 <div class="truncate text-[10.5px] text-text-dim">

@@ -22,6 +22,7 @@ import type { NowPlayingData } from "../ipc";
 
 interface NavBarProps {
   verticalTabs?: boolean;
+  searchEngineName?: string;
   onMinimize: () => void;
   onMaximize: () => void;
   onCloseWindow: () => void;
@@ -210,8 +211,8 @@ export function NavBar(props: NavBarProps) {
           class="w-full flex-1 bg-transparent text-[13px] text-text outline-none select-text placeholder:text-text-dim"
           type="text"
           value={props.url}
-          placeholder="Search Google or enter website URL"
-          aria-label="Search Google or enter website URL"
+          placeholder={`Search ${props.searchEngineName || "Google"} or enter website URL`}
+          aria-label={`Search ${props.searchEngineName || "Google"} or enter website URL`}
           aria-controls={SUGGESTIONS_LISTBOX_ID}
           aria-autocomplete="list"
           aria-activedescendant={

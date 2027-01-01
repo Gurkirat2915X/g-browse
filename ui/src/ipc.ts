@@ -57,6 +57,7 @@ export interface SuggestionsViewPayload {
   selected_index: number;
   opening: boolean;
   closing: boolean;
+  engine_name?: string;
 }
 
 export interface DownloadItem {
@@ -107,6 +108,9 @@ export interface SiteMenuData {
   secure: boolean;
   incognito: boolean;
   permissions: SitePermissionItem[];
+  fingerprint_enabled?: boolean;
+  fingerprint_protected?: boolean;
+  fingerprint_mode?: string;
 }
 
 export interface PermissionPromptData {
@@ -120,6 +124,70 @@ export interface PermissionPromptData {
   incognito: boolean;
 }
 
+export interface SearchEngineInfo {
+  id: string;
+  name: string;
+  search_url: string;
+  suggest_url?: string | null;
+  supports_suggestions?: boolean;
+  custom?: boolean;
+}
+
+export interface SearchSettings {
+  engine: SearchEngineInfo;
+  presets: SearchEngineInfo[];
+  custom?: SearchEngineInfo | null;
+}
+
+export interface ThemeModeOption {
+  id: "system" | "light" | "dark";
+  label: string;
+}
+
+export interface ThemeSkinOption {
+  id: string;
+  label: string;
+  light: Record<string, string>;
+  dark: Record<string, string>;
+}
+
+export interface AppearanceSettings {
+  mode: "system" | "light" | "dark";
+  skin: string;
+  modes: ThemeModeOption[];
+  skins: ThemeSkinOption[];
+  home_background?: string | null;
+  home_background_preview?: string | null;
+}
+
+export interface FingerprintSettings {
+  mode: "off" | "standard" | "strict";
+  exceptions: string[];
+}
+
+export interface DnsProviderOption {
+  id: string;
+  name: string;
+  template: string;
+}
+
+export interface DnsSettings {
+  mode: "system" | "secure";
+  provider: string;
+  custom_url: string;
+  fallback: boolean;
+  template?: string | null;
+  restart_required?: boolean;
+  providers: DnsProviderOption[];
+}
+
+export interface DownloadSettings {
+  mode: "ask" | "folder";
+  folder: string;
+  custom: boolean;
+  system_default: string;
+}
+
 export interface SettingsData {
   version?: string;
   gshield_enabled?: boolean;
@@ -128,9 +196,54 @@ export interface SettingsData {
   permissions: PermissionEntry[];
   gshield_rules: number;
   downloads_dir: string;
+  downloads?: DownloadSettings;
   search_suggestions?: boolean;
   vertical_tabs?: boolean;
   vertical_tabs_auto_collapse?: boolean;
+  search?: SearchSettings;
+  appearance?: AppearanceSettings;
+  fingerprint?: FingerprintSettings;
+  dns?: DnsSettings;
+}
+
+export interface TabSearchTab {
+  id: number;
+  title: string;
+  url: string;
+  favicon?: string | null;
+  is_loading?: boolean;
+  is_playing_audio?: boolean;
+  is_muted?: boolean;
+  lazy?: boolean;
+}
+
+export interface TabSearchClosed {
+  url: string;
+  title: string;
+  favicon?: string | null;
+  original_index: number;
+  closed_at: number;
+  stack_index: number;
+}
+
+export interface TabSearchPayload {
+  tabs: TabSearchTab[];
+  active_id: number;
+  closed: TabSearchClosed[];
+}
+
+export interface ContextMenuData {
+  x: number;
+  y: number;
+  selection_text: string;
+  link_url: string;
+  image_url: string;
+  is_editable: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+  engine_name: string;
+  search_url: string;
+  incognito: boolean;
 }
 
 export interface GShieldFeatureToggles {
@@ -187,14 +300,15 @@ export interface ReleaseNote {
   url: string;
   published_at: string;
   body: string;
+  source?: string;
 }
 
 export interface WhatsNewState {
   current_version: string;
   seen_version: string;
   is_new: boolean;
-  releases: ReleaseNote[];
-  has_current: boolean;
+  has_notes?: boolean;
+  release: ReleaseNote | null;
 }
 
 export interface UpdateState {
@@ -260,6 +374,46 @@ export type OutboundMessage =
   | { type: "remove_permission"; origin: string; kind: string }
   | { type: "clear_permissions" }
   | { type: "set_search_suggestions"; enabled: boolean }
+  | {
+      type: "set_search_engine";
+      id: string;
+      custom?: { name: string; search_url: string; suggest_url?: string };
+    }
+  | { type: "set_appearance_mode"; mode: "system" | "light" | "dark" }
+  | { type: "set_color_theme"; skin: string }
+  | { type: "choose_home_background" }
+  | { type: "clear_home_background" }
+  | { type: "set_download_mode"; mode: "ask" | "folder" }
+  | { type: "choose_download_folder" }
+  | { type: "reset_download_folder" }
+  | { type: "set_fingerprint_mode"; mode: "off" | "standard" | "strict" }
+  | { type: "site_menu_set_fingerprint"; origin: string; protected: boolean }
+  | {
+      type: "set_dns_settings";
+      mode: "system" | "secure";
+      provider: string;
+      custom_url: string;
+      fallback: boolean;
+    }
+  | { type: "restart_app" }
+  | {
+      type: "clear_browsing_data";
+      range_secs: number;
+      history: boolean;
+      cookies: boolean;
+      cache: boolean;
+      downloads: boolean;
+      permissions: boolean;
+    }
+  | { type: "open_tab_search" }
+  | { type: "open_clear_data" }
+  | { type: "tab_search_pick"; kind: "tab"; id: number }
+  | { type: "tab_search_pick"; kind: "closed"; stack_index: number }
+  | { type: "tab_search_close" }
+  | { type: "tab_search_resize"; height: number }
+  | { type: "context_menu_action"; action: string }
+  | { type: "context_menu_close" }
+  | { type: "context_menu_resize"; height: number }
   | { type: "set_vertical_tabs"; enabled: boolean }
   | { type: "set_vertical_tabs_auto_collapse"; enabled: boolean }
   | { type: "sidebar_hover"; hovered: boolean }
@@ -298,6 +452,7 @@ export type OutboundMessage =
       opening: boolean;
       closing: boolean;
       height: number;
+      engine_name?: string;
     }
   | { type: "request_suggestions_view" }
   | { type: "suggestions_pick"; url: string }
@@ -324,6 +479,14 @@ declare global {
     __gbrowseSetIncognito?: (incognito: boolean) => void;
     __gbrowseSetVerticalTabs?: (enabled: boolean) => void;
     __gbrowseInitialIncognito?: boolean;
+    __gbrowseInitialSearchEngine?: SearchEngineInfo;
+    __gbrowseSetSearchEngine?: (engine: SearchEngineInfo) => void;
+    __gbrowseSetTabSearch?: (payload: TabSearchPayload) => void;
+    __gbrowseSetContextMenu?: (data: ContextMenuData) => void;
+    __gbrowseOpenClearData?: () => void;
+    __gbrowseClearDataResult?: (result: any) => void;
+    __gbrowseSearchEngineResult?: (result: { ok: boolean; error?: string | null } | boolean) => void;
+    __gbrowseDnsResult?: (result: { ok: boolean; error?: string | null }) => void;
     __gbrowseSetSettingsData?: (data: SettingsData) => void;
     __gbrowseSetPermissionPrompt?: (data: PermissionPromptData | null) => void;
     __gbrowseSetSiteMenu?: (data: SiteMenuData | null) => void;

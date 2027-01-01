@@ -1,3 +1,4 @@
+﻿import "./theme";
 import { Show, createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { SiteMenu } from "./components/SiteMenu";
@@ -14,7 +15,7 @@ function SiteMenuPopupApp() {
   const [data, setData] = createSignal<SiteMenuData | null>(null);
 
   // Site menu closes via explicit outside clicks (toolbar/page), Esc, lock
-  // toggle, and navigation/tab changes — not window blur, which can fire
+  // toggle, and navigation/tab changes â€” not window blur, which can fire
   // spuriously during WebView focus handoffs and close the menu right after
   // it opens.
   createPopupShell({
@@ -47,6 +48,9 @@ function SiteMenuPopupApp() {
             postIpc({ type: "site_menu_forget_permission", origin, kind })
           }
           onReset={(origin) => postIpc({ type: "site_menu_reset", origin })}
+          onToggleFingerprint={(origin, protectedOn) =>
+            postIpc({ type: "site_menu_set_fingerprint", origin, protected: protectedOn })
+          }
           onManage={() => postIpc({ type: "open_settings_permissions" })}
           onClose={() => postIpc({ type: "site_menu_close" })}
         />

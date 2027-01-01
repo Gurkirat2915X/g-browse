@@ -1,6 +1,8 @@
+﻿import "./theme";
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { ToolbarApp, type ToolbarBridge } from "./ToolbarApp";
+import { activeSearchEngine } from "./searchEngine";
 import { applyArtworkThemeFromUrl, resetArtTheme } from "./artTheme";
 import {
   postIpc,
@@ -45,7 +47,7 @@ function createTabRecord(tab: TabItem): TabRecord {
 
 // Rust pushes state into this webview via evaluate_script calls to the
 // window.__gbrowse* callbacks, starting immediately after the webview is built
-// (src/main.rs) — potentially before this bundle executes or before the
+// (src/main.rs) â€” potentially before this bundle executes or before the
 // component mounts. All signals and callbacks therefore live at module scope,
 // not inside onMount, so early pushes land in live signals instead of being
 // dropped. ToolbarApp additionally sends a `request_toolbar_state` handshake on
@@ -55,7 +57,10 @@ const [activeId, setActiveId] = createSignal(0);
 const [url, setUrl] = createSignal("");
 const [isLoading, setIsLoading] = createSignal(false);
 const [isBookmarked, setIsBookmarked] = createSignal(false);
-const [incognito, setIncognito] = createSignal(false);
+const [incognito, setIncognito] = createSignal(Boolean(window.__gbrowseInitialIncognito));
+if (window.__gbrowseInitialIncognito) {
+  document.documentElement.dataset.incognito = "true";
+}
 const [verticalTabs, setVerticalTabs] = createSignal(false);
 const [canGoBack, setCanGoBack] = createSignal(false);
 const [canGoForward, setCanGoForward] = createSignal(false);
@@ -146,6 +151,7 @@ const bridge: ToolbarBridge = {
   isLoading,
   isBookmarked,
   incognito,
+  searchEngine: activeSearchEngine,
   verticalTabs,
   canGoBack,
   canGoForward,
@@ -213,7 +219,7 @@ window.__gbrowseSetTabTitle = (id, title) => {
 window.__gbrowseSetUrl = (nextUrl) => {
   // Only suppress host URL updates while the user is actively editing the
   // field. A focused-but-unedited field (e.g. right after opening a new tab)
-  // must still show navigations — including site-initiated ones — immediately.
+  // must still show navigations â€” including site-initiated ones â€” immediately.
   const editing =
     urlDirty && document.activeElement === urlInputEl && document.hasFocus();
   if (!editing) {
@@ -246,9 +252,8 @@ window.__gbrowseSetVerticalTabs = (enabled) => {
 window.__gbrowseSetIncognito = (on) => {
   const enabled = Boolean(on);
   setIncognito(enabled);
-  // Also flips the dataset consumed by the incognito theme override
-  // (theme.css `:root[data-incognito="true"]`); keep this path so the
-  // request_toolbar_state re-send re-applies theming.
+  // Incognito follows the selected theme/skin; the data attribute only drives
+  // the incognito icon/badge and labels.
   if (enabled) {
     document.documentElement.dataset.incognito = "true";
   } else {
@@ -327,6 +332,20 @@ window.__gbrowseSetAudioBands = (next) => {
 window.__gbrowseSetSiteMenuOpen = (open) => {
   setSiteMenuOpen(Boolean(open));
 };
+
+window.addEventListener("keydown", (e) => {
+  if (!e.isTrusted) return;
+  if (e.ctrlKey && e.shiftKey && !e.altKey) {
+    const key = e.key.toLowerCase();
+    if (key === "a") {
+      e.preventDefault();
+      postIpc({ type: "open_tab_search" });
+    } else if (key === "delete") {
+      e.preventDefault();
+      postIpc({ type: "open_clear_data" });
+    }
+  }
+});
 
 const root = document.getElementById("root");
 if (root) {
