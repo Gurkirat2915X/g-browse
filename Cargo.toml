@@ -2,8 +2,14 @@
 name = "g-browse"
 version = "0.1.1"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [dependencies]
+adblock = { version = "0.14.0", default-features = false, features = [
+    "embedded-domain-resolver",
+    "full-regex-handling",
+] }
+base64 = "0.22"
 serde_json = "1.0.157"
 sha2 = "0.10"
 tao = "0.38.0"
@@ -23,6 +29,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Media",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62.2"
