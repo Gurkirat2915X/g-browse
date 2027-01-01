@@ -42,7 +42,7 @@ type Section =
   | "bookmarks"
   | "whatsnew";
 const PAGE_SIZE = 20;
-const FALLBACK_VERSION = "0.2.0";
+const FALLBACK_VERSION = "0.2.1";
 
 const btnClass =
   "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-input bg-bg-input px-3 text-xs font-semibold text-text transition-colors hover:enabled:bg-bg-hover disabled:cursor-default disabled:opacity-45";

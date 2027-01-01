@@ -144,11 +144,7 @@ export function Sidebar(props: SidebarProps) {
       onMouseLeave={() => postIpc({ type: "sidebar_hover", hovered: false })}
     >
       <div
-        class="flex h-10 shrink-0 items-center gap-1 border-b border-border-soft px-2"
-        classList={{
-          "justify-center": collapsed(),
-          "justify-between": !collapsed(),
-        }}
+        class="flex h-10 shrink-0 items-center gap-2 border-b border-border-soft pr-2 pl-3"
         onMouseDown={(e) => {
           if (e.button === 0 && e.target === e.currentTarget) props.onDragStart();
         }}
@@ -156,14 +152,6 @@ export function Sidebar(props: SidebarProps) {
           if (e.target === e.currentTarget) props.onMaximize();
         }}
       >
-        <Show when={!collapsed()}>
-          <span class="flex items-center gap-1.5 pl-1 text-[11px] font-semibold tracking-wide text-text-dim uppercase">
-            <Show when={props.incognito}>
-              <VenetianMask size={13} stroke-width={2} class="text-text-muted" />
-            </Show>
-            Tabs
-          </span>
-        </Show>
         <button
           type="button"
           class="motion-press inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
@@ -173,6 +161,15 @@ export function Sidebar(props: SidebarProps) {
         >
           <Plus size={16} stroke-width={2} />
         </button>
+        <span
+          class="sidebar-reveal flex min-w-0 items-center gap-1.5 truncate text-[11px] font-semibold tracking-wide text-text-dim uppercase"
+          classList={{ "sidebar-label-hidden": collapsed() }}
+        >
+          <Show when={props.incognito}>
+            <VenetianMask size={13} stroke-width={2} class="shrink-0 text-text-muted" />
+          </Show>
+          Tabs
+        </span>
       </div>
 
       <div
@@ -196,10 +193,10 @@ export function Sidebar(props: SidebarProps) {
                 tabIndex={isActive() ? 0 : -1}
                 draggable={true}
                 title={collapsed() ? tab.title() || "New Tab" : tab.url()}
-                class="group relative flex h-[34px] w-full shrink-0 cursor-pointer items-center rounded-lg border transition-colors"
+                class="group relative flex h-[34px] w-full shrink-0 cursor-pointer items-center gap-2 overflow-hidden rounded-lg border pl-2 transition-colors"
                 classList={{
-                  "justify-center px-0": collapsed(),
-                  "gap-2 px-2": !collapsed(),
+                  "pr-0": collapsed(),
+                  "pr-2": !collapsed(),
                   "border-border bg-bg-nav text-text-strong shadow-sm": isActive(),
                   "border-transparent text-text-muted hover:bg-bg-tab-hover hover:text-text-strong":
                     !isActive(),
@@ -286,50 +283,56 @@ export function Sidebar(props: SidebarProps) {
                     />
                   </Show>
                 </span>
-                <Show when={!collapsed()}>
-                  <span
-                    class="min-w-0 flex-1 truncate"
-                    classList={{ "opacity-65": tab.lazy() }}
-                  >
-                    {tab.title() || "New Tab"}
-                  </span>
-                  <Show when={tab.is_playing_audio() || tab.is_muted()}>
-                    <button
-                      type="button"
-                      class="inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded bg-transparent transition-colors hover:bg-bg-hover"
-                      classList={{
-                        "text-text-dim": tab.is_muted(),
-                        "text-dl-fg": !tab.is_muted(),
-                      }}
-                      title={tab.is_muted() ? "Unmute tab" : "Mute tab"}
-                      aria-label={tab.is_muted() ? "Unmute tab" : "Mute tab"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        props.onToggleMute(tab.id);
-                      }}
-                    >
-                      {tab.is_muted() ? (
-                        <VolumeX size={13} stroke-width={2} />
-                      ) : (
-                        <Volume2 size={13} stroke-width={2} />
-                      )}
-                    </button>
-                  </Show>
+                <span
+                  class="sidebar-reveal min-w-0 flex-1 truncate"
+                  classList={{
+                    "sidebar-label-hidden": collapsed(),
+                    "opacity-65": tab.lazy(),
+                  }}
+                >
+                  {tab.title() || "New Tab"}
+                </span>
+                <Show when={tab.is_playing_audio() || tab.is_muted()}>
                   <button
                     type="button"
-                    tabIndex={-1}
-                    class="inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded bg-transparent text-text-dim opacity-0 transition-opacity group-hover:opacity-100 hover:bg-bg-hover hover:text-text-strong"
-                    classList={{ "opacity-100": isActive() }}
-                    title="Close tab"
-                    aria-label={`Close ${tab.title() || "New Tab"}`}
+                    class="sidebar-reveal inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded bg-transparent hover:bg-bg-hover"
+                    classList={{
+                      "sidebar-label-hidden": collapsed(),
+                      "text-text-dim": tab.is_muted(),
+                      "text-dl-fg": !tab.is_muted(),
+                    }}
+                    title={tab.is_muted() ? "Unmute tab" : "Mute tab"}
+                    aria-label={tab.is_muted() ? "Unmute tab" : "Mute tab"}
                     onClick={(e) => {
                       e.stopPropagation();
-                      closeWithAnimation(tab.id);
+                      props.onToggleMute(tab.id);
                     }}
                   >
-                    <X size={13} stroke-width={2} />
+                    {tab.is_muted() ? (
+                      <VolumeX size={13} stroke-width={2} />
+                    ) : (
+                      <Volume2 size={13} stroke-width={2} />
+                    )}
                   </button>
                 </Show>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  class="sidebar-reveal inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded bg-transparent text-text-dim hover:bg-bg-hover hover:text-text-strong"
+                  classList={{
+                    "sidebar-label-hidden": collapsed(),
+                    "opacity-100": !collapsed() && isActive(),
+                    "opacity-0 group-hover:opacity-100": !collapsed() && !isActive(),
+                  }}
+                  title="Close tab"
+                  aria-label={`Close ${tab.title() || "New Tab"}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeWithAnimation(tab.id);
+                  }}
+                >
+                  <X size={13} stroke-width={2} />
+                </button>
               </div>
             );
           }}

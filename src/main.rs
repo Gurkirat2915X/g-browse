@@ -11,6 +11,7 @@ mod updater;
 mod whats_new;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,106 @@ const SITE_MENU_POPUP_HEIGHT: f64 = 380.0;
 const SUGGESTIONS_POPUP_MAX_HEIGHT: f64 = 248.0;
 const SIDEBAR_WIDTH_FULL: f64 = 220.0;
 const SIDEBAR_WIDTH_RAIL: f64 = 52.0;
+// Material 3 Expressive spatial springs (mirrors ui/src/motion.ts):
+// expand on the default spatial spring, collapse on the faster spatial spring.
+#[derive(Clone, Copy)]
+struct SpringSpec {
+    zeta: f64,
+    stiffness: f64,
+}
+const SIDEBAR_SPRING_OPEN: SpringSpec = SpringSpec {
+    zeta: 0.8,
+    stiffness: 380.0,
+};
+const SIDEBAR_SPRING_CLOSE: SpringSpec = SpringSpec {
+    zeta: 0.6,
+    stiffness: 800.0,
+};
+
+struct SidebarSpring {
+    position: f64,
+    velocity: f64,
+    target: f64,
+    running: bool,
+    zeta: f64,
+    stiffness: f64,
+    last_tick: Instant,
+}
+
+impl SidebarSpring {
+    fn new(position: f64) -> Self {
+        Self {
+            position,
+            velocity: 0.0,
+            target: position,
+            running: false,
+            zeta: SIDEBAR_SPRING_OPEN.zeta,
+            stiffness: SIDEBAR_SPRING_OPEN.stiffness,
+            last_tick: Instant::now(),
+        }
+    }
+
+    fn jump_to(&mut self, position: f64) {
+        self.position = position;
+        self.target = position;
+        self.velocity = 0.0;
+        self.running = false;
+        self.last_tick = Instant::now();
+    }
+
+    fn animate_to(&mut self, target: f64, spec: SpringSpec) -> bool {
+        self.target = target;
+        self.zeta = spec.zeta;
+        self.stiffness = spec.stiffness;
+        self.last_tick = Instant::now();
+        self.running = (self.position - target).abs() > 0.05 || self.velocity.abs() > 0.5;
+        self.running
+    }
+
+    /// Advances the damped spring using fixed small substeps for stability.
+    fn step(&mut self, now: Instant) -> bool {
+        if !self.running {
+            return false;
+        }
+        let dt = (now - self.last_tick).as_secs_f64().clamp(0.0, 0.05);
+        self.last_tick = now;
+        if dt > 0.0 {
+            let w0 = self.stiffness.sqrt();
+            let damping = 2.0 * self.zeta * w0;
+            let substeps = ((dt / (1.0 / 240.0)).ceil() as usize).clamp(1, 16);
+            let h = dt / substeps as f64;
+            for _ in 0..substeps {
+                let accel =
+                    -self.stiffness * (self.position - self.target) - damping * self.velocity;
+                self.velocity += accel * h;
+                self.position += self.velocity * h;
+            }
+        }
+        if (self.position - self.target).abs() < 0.2 && self.velocity.abs() < 1.5 {
+            self.jump_to(self.target);
+            return false;
+        }
+        true
+    }
+}
+
+fn spawn_sidebar_ticker(
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        while !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(8));
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if proxy.send_event(UserEvent::SidebarAnimTick(id)).is_err() {
+                break;
+            }
+        }
+    });
+}
 /// Time the popup CLOSE animation takes before the WebView is hidden.
 /// Keep in sync with `--motion-popup-close` in motion.css.
 const POPUP_CLOSE_ANIM_MS: u64 = 150;
@@ -248,6 +349,7 @@ fn downloads_popup_rect(window_width: f64, toolbar_height: f64) -> Rect {
 #[derive(Debug)]
 pub enum UserEvent {
     ToolbarIpc(String),
+    SidebarAnimTick(u64),
     Shortcut(String),
     TabUrlChanged {
         tab_id: u64,
@@ -1166,6 +1268,9 @@ fn main() -> wry::Result<()> {
         .build_as_child(&window)?;
     let _ = sidebar.set_visible(storage.vertical_tabs_enabled());
     let mut sidebar_hovered = false;
+    let mut sidebar_spring = SidebarSpring::new(sidebar_current_width(&storage, false));
+    let mut sidebar_anim_id: u64 = 0;
+    let mut sidebar_anim_cancel: Option<Arc<AtomicBool>> = None;
 
     if incognito {
         let _ = toolbar
@@ -1323,6 +1428,15 @@ fn main() -> wry::Result<()> {
                 let _ = toolbar.evaluate_script(
                     "window.__gbrowseCloseSuggestions && window.__gbrowseCloseSuggestions();",
                 );
+            }};
+        }
+
+        macro_rules! stop_sidebar_anim {
+            () => {{
+                if let Some(cancel) = sidebar_anim_cancel.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                sidebar_anim_id = sidebar_anim_id.wrapping_add(1);
             }};
         }
 
@@ -1849,7 +1963,13 @@ fn main() -> wry::Result<()> {
                     let resting = sidebar_resting_width(&storage);
                     let _ = toolbar.set_bounds(toolbar_rect(logical.width, current_toolbar_height));
                     if storage.vertical_tabs_enabled() {
-                        let width = sidebar_current_width(&storage, sidebar_hovered);
+                        let width = if sidebar_spring.running {
+                            sidebar_spring
+                                .position
+                                .clamp(SIDEBAR_WIDTH_RAIL, SIDEBAR_WIDTH_FULL)
+                        } else {
+                            sidebar_current_width(&storage, sidebar_hovered)
+                        };
                         let _ = sidebar.set_bounds(sidebar_rect(
                             width,
                             logical.height,
@@ -2543,6 +2663,8 @@ fn main() -> wry::Result<()> {
                                 sidebar_hovered,
                                 is_fullscreen,
                             );
+                            stop_sidebar_anim!();
+                            sidebar_spring.jump_to(sidebar_current_width(&storage, false));
                             if suggestions_popup_open {
                                 let sz = window_logical();
                                 let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
@@ -2584,6 +2706,8 @@ fn main() -> wry::Result<()> {
                                 sidebar_hovered,
                                 is_fullscreen,
                             );
+                            stop_sidebar_anim!();
+                            sidebar_spring.jump_to(sidebar_current_width(&storage, false));
                             if suggestions_popup_open {
                                 let sz = window_logical();
                                 let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
@@ -2853,16 +2977,40 @@ fn main() -> wry::Result<()> {
                         {
                             sidebar_hovered = hovered;
                             if storage.vertical_tabs_enabled() && !is_fullscreen {
-                                let sz = window_logical();
-                                let width = if storage.vertical_tabs_auto_collapse()
-                                    && !sidebar_hovered
-                                {
-                                    SIDEBAR_WIDTH_RAIL
+                                if storage.vertical_tabs_auto_collapse() {
+                                    let target = if sidebar_hovered {
+                                        SIDEBAR_WIDTH_FULL
+                                    } else {
+                                        SIDEBAR_WIDTH_RAIL
+                                    };
+                                    let spec = if sidebar_hovered {
+                                        SIDEBAR_SPRING_OPEN
+                                    } else {
+                                        SIDEBAR_SPRING_CLOSE
+                                    };
+                                    stop_sidebar_anim!();
+                                    let id = sidebar_anim_id;
+                                    if sidebar_spring.animate_to(target, spec) {
+                                        let cancel = Arc::new(AtomicBool::new(false));
+                                        spawn_sidebar_ticker(proxy.clone(), id, cancel.clone());
+                                        sidebar_anim_cancel = Some(cancel);
+                                    } else {
+                                        let sz = window_logical();
+                                        let _ = sidebar.set_bounds(sidebar_rect(
+                                            target,
+                                            sz.height,
+                                            current_toolbar_height,
+                                        ));
+                                    }
                                 } else {
-                                    SIDEBAR_WIDTH_FULL
-                                };
-                                let _ = sidebar
-                                    .set_bounds(sidebar_rect(width, sz.height, current_toolbar_height));
+                                    let sz = window_logical();
+                                    let _ = sidebar.set_bounds(sidebar_rect(
+                                        SIDEBAR_WIDTH_FULL,
+                                        sz.height,
+                                        current_toolbar_height,
+                                    ));
+                                    sidebar_spring.jump_to(SIDEBAR_WIDTH_FULL);
+                                }
                             }
                         }
                     }
@@ -3272,6 +3420,40 @@ fn main() -> wry::Result<()> {
                 *control_flow = ControlFlow::Exit;
             }
 
+            Event::UserEvent(UserEvent::SidebarAnimTick(id)) => {
+                if id != sidebar_anim_id {
+                    return;
+                }
+                let running = sidebar_spring.step(Instant::now());
+                if storage.vertical_tabs_enabled() && !is_fullscreen {
+                    let sz = window_logical();
+                    let width = sidebar_spring
+                        .position
+                        .clamp(SIDEBAR_WIDTH_RAIL, SIDEBAR_WIDTH_FULL);
+                    let _ = sidebar.set_bounds(sidebar_rect(
+                        width,
+                        sz.height,
+                        current_toolbar_height,
+                    ));
+                }
+                if !running {
+                    if let Some(cancel) = sidebar_anim_cancel.take() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    if storage.vertical_tabs_enabled() && !is_fullscreen {
+                        let sz = window_logical();
+                        let width = sidebar_spring
+                            .target
+                            .clamp(SIDEBAR_WIDTH_RAIL, SIDEBAR_WIDTH_FULL);
+                        let _ = sidebar.set_bounds(sidebar_rect(
+                            width,
+                            sz.height,
+                            current_toolbar_height,
+                        ));
+                    }
+                }
+            }
+
             Event::UserEvent(UserEvent::FullscreenChanged(enter)) => {
                 is_fullscreen = enter;
                 if enter {
@@ -3285,6 +3467,8 @@ fn main() -> wry::Result<()> {
                     let _ = toolbar.set_visible(false);
                     let _ = sidebar.set_visible(false);
                     sidebar_hovered = false;
+                    stop_sidebar_anim!();
+                    sidebar_spring.jump_to(sidebar_current_width(&storage, false));
                     window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     let phys = window.inner_size();
                     if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
@@ -3317,10 +3501,13 @@ fn main() -> wry::Result<()> {
                         current_toolbar_height,
                         resting,
                     );
+                    sidebar_hovered = false;
+                    stop_sidebar_anim!();
+                    let sidebar_width = sidebar_current_width(&storage, false);
+                    sidebar_spring.jump_to(sidebar_width);
                     if storage.vertical_tabs_enabled() {
-                        let width = sidebar_current_width(&storage, false);
                         let _ = sidebar.set_bounds(sidebar_rect(
-                            width,
+                            sidebar_width,
                             sz.height,
                             current_toolbar_height,
                         ));

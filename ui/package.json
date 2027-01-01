@@ -1,7 +1,7 @@
 {
   "name": "g-browse-ui",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "scripts": {
     "build:toolbar": "vite build --mode toolbar",

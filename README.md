@@ -4,7 +4,7 @@
   <p>A lightweight, fast desktop web browser built with Rust, SolidJS, TypeScript, and Tailwind CSS v4.</p>
   <p>
     <a href="https://github.com/Gurkirat2915X/g-browse/releases/latest">
-      <img src="https://img.shields.io/badge/release-v0.2.0-2563eb?style=flat-square" alt="Release v0.2.0" />
+      <img src="https://img.shields.io/badge/release-v0.2.1-2563eb?style=flat-square" alt="Release v0.2.1" />
     </a>
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0f172a?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/rust-2024-ea580c?style=flat-square" alt="Rust 2024" />
@@ -30,8 +30,8 @@
 
 Download the latest release from the [Releases page](https://github.com/Gurkirat2915X/g-browse/releases/latest):
 
-- **Installer (recommended):** `g-browse-0.2.0-setup-x64.exe` — installs per-user into `%LOCALAPPDATA%\Programs\G-browse` with no administrator prompt. Adds Start Menu shortcuts (including **Incognito**) and an optional Desktop shortcut.
-- **Portable:** `g-browse-v0.2.0-windows-x64.zip` — extract and run `g-browse.exe`.
+- **Installer (recommended):** `g-browse-0.2.1-setup-x64.exe` - installs per-user into `%LOCALAPPDATA%\Programs\G-browse` with no administrator prompt. Adds Start Menu shortcuts (including **Incognito**) and an optional Desktop shortcut.
+- **Portable:** `g-browse-v0.2.1-windows-x64.zip` - extract and run `g-browse.exe`.
 
 > **Note:** Binaries are currently unsigned, so Windows SmartScreen may show a warning on first launch. Choose **More info → Run anyway** if you trust the build.
 
@@ -57,7 +57,7 @@ Download the latest release from the [Releases page](https://github.com/Gurkirat
 - **Smart address bar suggestions** — a floating overlay rendered above the webpage (content never shifts), with ranked local matches across bookmarks and history (host/prefix, fuzzy, multi-word, visit/recency scoring, URL merging), highlighted title/URL, visit/bookmark metadata, keyboard/hover sync, Delete to remove history entries, a final Google Search row, and opt-in Google autocomplete in Settings → Privacy (off by default, disabled in Incognito).
 - **Artwork-themed media player** — the Dynamic Island popup and toolbar pill derive a live accent color from the album art, with six compact, smoothly damped waveform lines.
 - **Seamless active tab** — the selected tab blends continuously into the toolbar below without a divider line.
-- **Vertical tabs sidebar** — optional left-hand tab sidebar in Settings → Appearance (off by default, applies to Incognito too). The page resizes beside it, the top tab strip is removed so the search/nav row moves up to the top of the window, and window controls move into that row. “Collapse until hovered” shows only site icons in a 52px rail and expands on hover over the page without shifting content.
+- **Vertical tabs sidebar** — optional left-hand tab sidebar in Settings → Appearance (off by default, applies to Incognito too). The page resizes beside it, the top tab strip is removed so the search/nav row moves up to the top of the window, and window controls move into that row. “Collapse until hovered” shows only site icons in a 52px rail and springs open with Material 3 physics motion over the page without shifting content.
 
 ---
 

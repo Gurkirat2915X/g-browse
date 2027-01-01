@@ -325,6 +325,19 @@
     gb-pop-trigger-effects var(--motion-effects-fast) var(--spring-effects-fast) both;
 }
 
+/* ---------- Vertical sidebar labels (paired with native spring width) ---------- */
+.sidebar-reveal {
+  transition:
+    opacity var(--motion-effects-default) var(--spring-effects-default),
+    transform var(--motion-spatial-fast) var(--spring-spatial-fast);
+  will-change: opacity, transform;
+}
+.sidebar-reveal.sidebar-label-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-6px);
+}
+
 /* ---------- Loading bar pulse timing aligned with effects tokens ---------- */
 .anim-tab-dot,
 .anim-dl-pulse {
@@ -354,5 +367,8 @@
   [data-tab="true"] {
     animation-duration: 1ms !important;
     animation-delay: 0ms !important;
+  }
+  .sidebar-reveal {
+    transition-duration: 1ms !important;
   }
 }

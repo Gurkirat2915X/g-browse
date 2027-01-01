@@ -1,11 +1,11 @@
-; Inno Setup script for building a standalone per-user Windows installer (`g-browse-0.2.0-setup-x64.exe`).
+; Inno Setup script for building a standalone per-user Windows installer (`g-browse-0.2.1-setup-x64.exe`).
 ; Build on Windows with Inno Setup (`iscc installer\g-browse.iss`) after:
 ;   cd ui && bun run build
 ;   cd .. && cargo build --release
 
 #define MyAppName "G-browse"
 #ifndef MyAppVersion
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #endif
 #define MyAppPublisher "Gurkirat2915X"
 #define MyAppExeName "g-browse.exe"
