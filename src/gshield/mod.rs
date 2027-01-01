@@ -207,15 +207,17 @@ pub fn default_subscriptions() -> Vec<Subscription> {
         Subscription {
             id: "ublock-filters".to_string(),
             title: "uBlock filters".to_string(),
-            url: "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/filters.txt"
-                .to_string(),
+            url:
+                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"
+                    .to_string(),
             enabled: false,
         },
         Subscription {
             id: "ublock-badware".to_string(),
-            title: "uBlock filters – Badware risks".to_string(),
-            url: "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/badware.txt"
-                .to_string(),
+            title: "uBlock filters - Badware risks".to_string(),
+            url:
+                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt"
+                    .to_string(),
             enabled: false,
         },
         Subscription {
@@ -227,7 +229,10 @@ pub fn default_subscriptions() -> Vec<Subscription> {
     ]
 }
 
-fn normalize_config(cfg: &mut GShieldConfig) {
+/// Normalizes config values and migrates legacy subscription URLs.
+/// Returns true when a persisted change (URL migration) needs writing.
+fn normalize_config(cfg: &mut GShieldConfig) -> bool {
+    let mut migrated = false;
     cfg.version = 2;
     cfg.allowlist = cfg
         .allowlist
@@ -243,6 +248,11 @@ fn normalize_config(cfg: &mut GShieldConfig) {
     for mut sub in cfg.subscriptions.drain(..) {
         sub.title = sub.title.trim().to_string();
         sub.url = sub.url.trim().to_string();
+        let migrated_url = lists::migrate_legacy_filter_url(&sub.url);
+        if migrated_url != sub.url {
+            sub.url = migrated_url;
+            migrated = true;
+        }
         if !lists::is_safe_id(&sub.id) {
             sub.id = lists::make_id(&sub.title, &fixed);
         }
@@ -260,9 +270,10 @@ fn normalize_config(cfg: &mut GShieldConfig) {
         fixed.push(sub);
     }
     cfg.subscriptions = fixed;
+    migrated
 }
 
-/// Reads `config.json`; returns `(config, needs_v2_write)`.
+/// Reads `config.json`; returns `(config, needs_write)`.
 fn load_config_file(path: &Path) -> (GShieldConfig, bool) {
     let Some(raw) = read_file_capped(path, 256 * 1024) else {
         return (GShieldConfig::default(), false);
@@ -272,8 +283,8 @@ fn load_config_file(path: &Path) -> (GShieldConfig, bool) {
         .and_then(|v| v.get("version").and_then(Value::as_u64))
         == Some(2);
     let mut cfg = serde_json::from_str::<GShieldConfig>(&raw).unwrap_or_default();
-    normalize_config(&mut cfg);
-    (cfg, !is_v2)
+    let migrated = normalize_config(&mut cfg);
+    (cfg, !is_v2 || migrated)
 }
 
 // ---------------------------------------------------------------------------
@@ -439,13 +450,17 @@ fn update_lists(inner: &GShieldInner, force: bool) -> UpdateOutcome {
             continue;
         }
         let previous_error = entry.error.clone();
+        let previous_updated = entry.updated_at;
         match lists::download_list(&inner.dir, sub, entry, &ua) {
             Ok(true) => {
                 outcome.content_changed = true;
                 outcome.meta_changed = true;
             }
             Ok(false) => {
-                if entry.error != previous_error || entry.error.is_some() {
+                if entry.error != previous_error
+                    || entry.error.is_some()
+                    || entry.updated_at != previous_updated
+                {
                     entry.error = None;
                     outcome.meta_changed = true;
                 }
@@ -705,7 +720,7 @@ impl GShieldEngine {
     fn update_config<R>(&self, f: impl FnOnce(&mut GShieldConfig) -> R) -> Option<R> {
         let mut guard = self.inner.config.write().ok()?;
         let result = f(&mut guard);
-        normalize_config(&mut guard);
+        let _ = normalize_config(&mut guard);
         self.save_config(&guard);
         Some(result)
     }
@@ -1556,6 +1571,49 @@ mod tests {
         let (cfg2, needs_write2) = load_config_file(&path);
         assert!(!needs_write2);
         assert_eq!(cfg2.allowlist, cfg.allowlist);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_migrates_legacy_ublock_urls() {
+        let dir = temp_dir("cfg-url");
+        let path = dir.join("config.json");
+        let mut cfg = GShieldConfig::default();
+        for sub in &mut cfg.subscriptions {
+            if sub.id == "ublock-filters" {
+                sub.url =
+                    "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/filters.txt"
+                        .to_string();
+            }
+            if sub.id == "ublock-badware" {
+                sub.url =
+                    "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/badware.txt"
+                        .to_string();
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        let (migrated, needs_write) = load_config_file(&path);
+        assert!(needs_write);
+        assert!(
+            migrated
+                .subscriptions
+                .iter()
+                .any(|s| s.id == "ublock-filters"
+                    && s.url
+                        == "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt")
+        );
+        assert!(
+            migrated
+                .subscriptions
+                .iter()
+                .any(|s| s.id == "ublock-badware"
+                    && s.url
+                        == "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt")
+        );
+        // The saved migrated config no longer needs rewriting.
+        fs::write(&path, serde_json::to_string_pretty(&migrated).unwrap()).unwrap();
+        let (_, needs_write_again) = load_config_file(&path);
+        assert!(!needs_write_again);
         let _ = fs::remove_dir_all(dir);
     }
 

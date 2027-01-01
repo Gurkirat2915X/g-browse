@@ -373,7 +373,7 @@ export function SettingsApp() {
                           ? `Update ready (${update().tag}) — will apply automatically on close`
                           : update().status === "error"
                             ? update().message || "Update check failed"
-                            : "Auto-updates silently in the background"}
+                            : "Checks for updates once a day in the background"}
                 </span>
               </div>
               <Show

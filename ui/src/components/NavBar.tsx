@@ -162,7 +162,7 @@ export function NavBar(props: NavBarProps) {
         </button>
       </form>
 
-      <Show when={props.nowPlaying.is_playing}>
+      <Show when={props.nowPlaying.tab_id !== 0}>
         <DynamicIslandPill
           nowPlaying={props.nowPlaying}
           bands={props.bands}

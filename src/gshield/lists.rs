@@ -167,6 +167,37 @@ fn build_agent(read_timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
+/// Rewrites legacy built-in subscription URLs to their current homes.
+/// The old uBlock filter files moved from `gorhill/uBlock` to
+/// `uBlockOrigin/uAssets`; the old paths now return HTTP 404.
+pub fn migrate_legacy_filter_url(url: &str) -> String {
+    const LEGACY_UBLOCK: &str = "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/";
+    const CURRENT_UBLOCK: &str =
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/";
+    if let Some(rest) = url.strip_prefix(LEGACY_UBLOCK) {
+        format!("{CURRENT_UBLOCK}{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn note_not_modified(meta: &mut ListMeta, resp: &ureq::Response) {
+    if let Some(etag) = resp.header("ETag") {
+        let etag = etag.trim();
+        if !etag.is_empty() {
+            meta.etag = Some(etag.to_string());
+        }
+    }
+    if let Some(modified) = resp.header("Last-Modified") {
+        let modified = modified.trim();
+        if !modified.is_empty() {
+            meta.last_modified = Some(modified.to_string());
+        }
+    }
+    meta.updated_at = Some(now_secs());
+    meta.error = None;
+}
+
 /// Downloads one subscription if changed. Returns `Ok(true)` when a new list
 /// was stored, `Ok(false)` when unchanged (304 / same hash), `Err` on failure.
 /// Callers keep the previous list and record the error in `ListMeta::error`.
@@ -192,7 +223,10 @@ pub fn download_list(
 
     let resp = match req.call() {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(304, _)) => return Ok(false),
+        Err(ureq::Error::Status(304, resp)) => {
+            note_not_modified(meta, &resp);
+            return Ok(false);
+        }
         Err(ureq::Error::Status(code, _)) => {
             return Err(format!("HTTP {code}"));
         }
@@ -200,6 +234,12 @@ pub fn download_list(
     };
 
     let status = resp.status();
+    // ureq 2 returns 3xx responses (including conditional 304 Not Modified)
+    // as Ok(Response), so handle 304 before the 2xx check.
+    if status == 304 {
+        note_not_modified(meta, &resp);
+        return Ok(false);
+    }
     if !(200..300).contains(&status) {
         return Err(format!("unexpected HTTP {status}"));
     }
@@ -314,6 +354,70 @@ mod tests {
         assert!(list_looks_valid(
             "[Adblock Plus 2.0]\n! Title: Test\n||ads.example.com^\n"
         ));
+    }
+
+    #[test]
+    fn migrates_legacy_ublock_urls() {
+        assert_eq!(
+            migrate_legacy_filter_url(
+                "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/filters.txt"
+            ),
+            "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"
+        );
+        assert_eq!(
+            migrate_legacy_filter_url(
+                "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/badware.txt"
+            ),
+            "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt"
+        );
+        let custom = "https://example.com/my-list.txt";
+        assert_eq!(migrate_legacy_filter_url(custom), custom);
+    }
+
+    #[test]
+    fn http_304_is_unchanged_not_an_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"fresh\"\r\nLast-Modified: Fri, 01 Jan 2027 11:00:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+
+        let dir = std::env::temp_dir().join("g-browse-list-304-test");
+        let _ = fs::create_dir_all(&dir);
+        let sub = Subscription {
+            id: "test-list".to_string(),
+            title: "Test".to_string(),
+            url: format!("http://127.0.0.1:{port}/list.txt"),
+            enabled: true,
+        };
+        let mut meta = ListMeta {
+            etag: Some("\"old\"".to_string()),
+            updated_at: Some(1),
+            error: Some("unexpected HTTP 304".to_string()),
+            ..ListMeta::default()
+        };
+        let result = download_list(&dir, &sub, &mut meta, "g-browse-test");
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(result, Ok(false));
+        assert_eq!(meta.error, None);
+        assert_eq!(meta.etag.as_deref(), Some("\"fresh\""));
+        assert!(
+            meta.last_modified
+                .as_deref()
+                .is_some_and(|m| m.contains("01 Jan 2027"))
+        );
+        assert!(meta.updated_at.is_some_and(|u| u > 1));
     }
 
     #[test]

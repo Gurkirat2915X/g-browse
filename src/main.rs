@@ -109,6 +109,8 @@ pub enum UserEvent {
         title: String,
         artist: String,
         artwork: String,
+        has_media: bool,
+        ended: bool,
     },
     MediaCommand(MediaCommand),
     ArtworkFetched {
@@ -508,6 +510,54 @@ fn push_gshield_state_to_tabs(manager: &TabManager, gshield: &GShieldEngine) {
     let _ = (manager, gshield);
 }
 
+/// Picks the tab that owns the current media session: a tab actively playing
+/// audio first, otherwise the last tab that played as long as it still holds
+/// resumable (paused) media. Keeping the paused session means the dynamic
+/// island pill, media popup, and Windows SMTC controls stay usable after pausing.
+fn current_media_session<'a>(
+    manager: &'a TabManager,
+    audio_stack: &[u64],
+    last_audio_tab_id: Option<u64>,
+) -> Option<(&'a tabs::Tab, bool)> {
+    if let Some(tab) = audio_stack.iter().rev().copied().find_map(|id| {
+        let idx = manager.find_index_by_id(id)?;
+        let tab = manager.tabs.get(idx)?;
+        tab.is_playing_audio.then_some(tab)
+    }) {
+        return Some((tab, true));
+    }
+    let tab = last_audio_tab_id
+        .and_then(|id| manager.find_index_by_id(id))
+        .and_then(|idx| manager.tabs.get(idx))
+        .filter(|t| (t.has_media || !t.media_title.is_empty()) && !t.media_ended)?;
+    Some((tab, false))
+}
+
+/// Mirrors the current media session into Windows SMTC (playing or paused),
+/// or clears it when no session exists.
+fn sync_media_controller(
+    media: &mut Option<MediaController>,
+    manager: &TabManager,
+    audio_stack: &[u64],
+    last_audio_tab_id: Option<u64>,
+) {
+    let Some(mc) = media.as_mut() else {
+        return;
+    };
+    match current_media_session(manager, audio_stack, last_audio_tab_id) {
+        Some((tab, is_playing)) => {
+            let title = if tab.media_title.is_empty() {
+                tab.title.as_str()
+            } else {
+                tab.media_title.as_str()
+            };
+            let art = (!tab.media_artwork.is_empty()).then_some(tab.media_artwork.as_str());
+            mc.update(is_playing, title, &tab.media_artist, art);
+        }
+        None => mc.clear(),
+    }
+}
+
 fn main() -> wry::Result<()> {
     updater::cleanup_old_binary();
     let incognito = std::env::args().any(|a| a == "--incognito");
@@ -516,8 +566,11 @@ fn main() -> wry::Result<()> {
     let proxy = event_loop.create_proxy();
 
     // Silently check for updates & stage g-browse.exe.new in the background (applied on close/restart).
-    updater::check_and_stage_update_async(proxy.clone(), false);
-    whats_new::refresh_async(proxy.clone(), !incognito);
+    // Both checks are throttled to once every 24 hours and never run in Incognito.
+    if !incognito {
+        updater::check_and_stage_update_async(proxy.clone(), false, true);
+        whats_new::refresh_async(proxy.clone(), true);
+    }
 
     let icon_bytes: &[u8] = if incognito {
         include_bytes!("../assets/icon-incognito-64.rgba")
@@ -666,44 +719,48 @@ fn main() -> wry::Result<()> {
     let _ = island_popup.set_visible(false);
     let mut island_popup_open = false;
 
-    let sync_now_playing =
-        |toolbar: &WebView, island: &WebView, manager: &TabManager, audio_stack: &[u64]| {
-            let top_tab = audio_stack.iter().rev().copied().find_map(|id| {
-                let idx = manager.find_index_by_id(id)?;
-                let tab = manager.tabs.get(idx)?;
-                tab.is_playing_audio.then_some(tab)
-            });
-            let payload = if let Some(tab) = top_tab {
-                let title = if tab.media_title.is_empty() {
-                    tab.title.as_str()
-                } else {
-                    tab.media_title.as_str()
-                };
-                json!({
-                    "is_playing": true,
-                    "tab_id": tab.id,
-                    "title": title,
-                    "artist": tab.media_artist,
-                    "artwork": tab.media_artwork,
-                    "is_muted": tab.is_muted,
-                })
+    let sync_now_playing = |toolbar: &WebView,
+                            island: &WebView,
+                            manager: &TabManager,
+                            audio_stack: &[u64],
+                            last_audio_tab_id: Option<u64>| {
+        let payload = if let Some((tab, is_playing)) =
+            current_media_session(manager, audio_stack, last_audio_tab_id)
+        {
+            let title = if tab.media_title.is_empty() {
+                tab.title.as_str()
             } else {
-                json!({
-                    "is_playing": false,
-                    "tab_id": 0,
-                    "title": "",
-                    "artist": "",
-                    "artwork": "",
-                    "is_muted": false,
-                })
+                tab.media_title.as_str()
             };
-            if let Ok(encoded) = serde_json::to_string(&payload) {
-                let script = format!(
-                    "window.__gbrowseSetNowPlaying && window.__gbrowseSetNowPlaying({encoded});"
-                );
-                let _ = toolbar.evaluate_script(&script);
-                let _ = island.evaluate_script(&script);
-            }
+            json!({
+                "is_playing": is_playing,
+                "tab_id": tab.id,
+                "title": title,
+                "artist": tab.media_artist,
+                "artwork": tab.media_artwork,
+                "is_muted": tab.is_muted,
+            })
+        } else {
+            json!({
+                "is_playing": false,
+                "tab_id": 0,
+                "title": "",
+                "artist": "",
+                "artwork": "",
+                "is_muted": false,
+            })
+        };
+        if let Ok(encoded) = serde_json::to_string(&payload) {
+            let script = format!(
+                "window.__gbrowseSetNowPlaying && window.__gbrowseSetNowPlaying({encoded});"
+            );
+            let _ = toolbar.evaluate_script(&script);
+            let _ = island.evaluate_script(&script);
+        }
+    };
+    let media_session_active =
+        |manager: &TabManager, audio_stack: &[u64], last_audio_tab_id: Option<u64>| {
+            current_media_session(manager, audio_stack, last_audio_tab_id).is_some()
         };
 
     let mut download_manager = DownloadManager::new();
@@ -947,6 +1004,29 @@ fn main() -> wry::Result<()> {
                 }
                 if $save && !incognito {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
+                }
+                // Drop media state for closed tabs so stale sessions (and the
+                // audio meter) never linger after a tab goes away.
+                audio_stack.retain(|&id| manager.find_index_by_id(id).is_some());
+                if last_audio_tab_id
+                    .is_some_and(|id| manager.find_index_by_id(id).is_none())
+                {
+                    last_audio_tab_id = None;
+                }
+                let active_playing_id = audio_stack.iter().rev().copied().find(|&id| {
+                    manager
+                        .find_index_by_id(id)
+                        .and_then(|i| manager.tabs.get(i))
+                        .is_some_and(|t| t.is_playing_audio)
+                });
+                audio_meter.set_active(active_playing_id.is_some(), &proxy);
+                sync_media_controller(&mut media, &manager, &audio_stack, last_audio_tab_id);
+                sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
+                if island_popup_open
+                    && !media_session_active(&manager, &audio_stack, last_audio_tab_id)
+                {
+                    island_popup_open = false;
+                    let _ = island_popup.set_visible(false);
                 }
                 sync_toolbar(
                     &toolbar,
@@ -1217,7 +1297,9 @@ fn main() -> wry::Result<()> {
                 );
             }
             "check_updates" => {
-                updater::check_and_stage_update_async(proxy.clone(), true);
+                // Manual checks always bypass the 24-hour throttle; Incognito
+                // checks still work but never persist state to disk.
+                updater::check_and_stage_update_async(proxy.clone(), true, !incognito);
             }
             "restart_to_update" => {
                 if !incognito {
@@ -1490,7 +1572,7 @@ fn main() -> wry::Result<()> {
                                 downloads_popup_open = false;
                                 let _ = gshield_popup.set_visible(false);
                                 let _ = downloads_popup.set_visible(false);
-                                sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
+                                sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
                                 let sz = window_logical();
                                 let _ = island_popup
                                     .set_bounds(island_popup_rect(sz.width, current_toolbar_height));
@@ -1629,7 +1711,7 @@ fn main() -> wry::Result<()> {
                             if let Some(wv) = &tab.webview {
                                 tabs::set_webview_muted(wv, tab.is_muted);
                             }
-                            sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
+                            sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
                             sync_toolbar(
                                 &toolbar,
                                 &gshield_popup,
@@ -1842,7 +1924,7 @@ fn main() -> wry::Result<()> {
                             &home_url,
                             &settings_url,
                         );
-                        sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
+                        sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
                         sync_downloads(&toolbar, &downloads_popup, &download_manager);
                         if incognito {
                             let _ = toolbar.evaluate_script(
@@ -1953,11 +2035,11 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::TabTitleChanged { tab_id, title }) => {
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     let is_active = idx == manager.active_index;
-                    let (url, is_playing) = if let Some(tab) = manager.tabs.get_mut(idx) {
+                    let url = if let Some(tab) = manager.tabs.get_mut(idx) {
                         tab.title = title.clone();
-                        (tab.url.clone(), tab.is_playing_audio)
+                        tab.url.clone()
                     } else {
-                        (String::new(), false)
+                        String::new()
                     };
                     if !incognito {
                         storage.update_history_title(&url, &title);
@@ -1968,20 +2050,12 @@ fn main() -> wry::Result<()> {
                             last_session_save = Instant::now();
                         }
                     }
-                    if is_playing
-                        && audio_stack.last().copied() == Some(tab_id)
-                            && let Some(mc) = &mut media
-                            && let Some(tab) = manager.tabs.get(idx)
-                        {
-                            let m_title = if tab.media_title.is_empty() {
-                                tab.title.as_str()
-                            } else {
-                                tab.media_title.as_str()
-                            };
-                            let art = (!tab.media_artwork.is_empty())
-                                .then_some(tab.media_artwork.as_str());
-                            mc.update(true, m_title, &tab.media_artist, art);
-                        }
+                    if current_media_session(&manager, &audio_stack, last_audio_tab_id)
+                        .is_some_and(|(t, _)| t.id == tab_id)
+                    {
+                        sync_media_controller(&mut media, &manager, &audio_stack, last_audio_tab_id);
+                        sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
+                    }
                     if is_active {
                         if title.trim().is_empty() {
                             window.set_title("G-browse");
@@ -2007,6 +2081,15 @@ fn main() -> wry::Result<()> {
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     if let Some(tab) = manager.tabs.get_mut(idx) {
                         tab.is_loading = is_loading;
+                        if is_loading {
+                            // New document: drop media metadata so a paused
+                            // session doesn't leak across navigations.
+                            tab.media_title.clear();
+                            tab.media_artist.clear();
+                            tab.media_artwork.clear();
+                            tab.has_media = false;
+                            tab.media_ended = false;
+                        }
                         if !url.is_empty() && url != "about:blank" && !url.starts_with("data:") {
                             tab.url = url.clone();
                             if let Ok(mut u) = tab.shared_url.lock() {
@@ -2017,6 +2100,16 @@ fn main() -> wry::Result<()> {
                             let (back, fwd) = tabs::query_nav_state(wv);
                             tab.can_go_back = back;
                             tab.can_go_forward = fwd;
+                        }
+                    }
+                    if is_loading {
+                        sync_media_controller(&mut media, &manager, &audio_stack, last_audio_tab_id);
+                        sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
+                        if island_popup_open
+                            && !media_session_active(&manager, &audio_stack, last_audio_tab_id)
+                        {
+                            island_popup_open = false;
+                            let _ = island_popup.set_visible(false);
                         }
                     }
                     sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
@@ -2059,37 +2152,21 @@ fn main() -> wry::Result<()> {
                             .and_then(|i| manager.tabs.get(i))
                             .is_some_and(|t| t.is_playing_audio)
                     });
+                    if let Some(top_id) = active_playing_id {
+                        last_audio_tab_id = Some(top_id);
+                    }
                     audio_meter.set_active(active_playing_id.is_some(), &proxy);
 
-                    if let Some(mc) = &mut media {
-                        if let Some(top_id) = active_playing_id
-                            && let Some(top_tab) = manager
-                                .find_index_by_id(top_id)
-                                .and_then(|i| manager.tabs.get(i))
-                        {
-                            last_audio_tab_id = Some(top_id);
-                            let m_title = if top_tab.media_title.is_empty() {
-                                top_tab.title.as_str()
-                            } else {
-                                top_tab.media_title.as_str()
-                            };
-                            let art = (!top_tab.media_artwork.is_empty())
-                                .then_some(top_tab.media_artwork.as_str());
-                            mc.update(true, m_title, &top_tab.media_artist, art);
-                        } else {
-                            let fallback_title = last_audio_tab_id
-                                .and_then(|id| manager.find_index_by_id(id))
-                                .and_then(|i| manager.tabs.get(i))
-                                .map(|t| t.title.as_str())
-                                .unwrap_or("G-browse");
-                            mc.update(false, fallback_title, "G-browse", None);
-                            if island_popup_open {
-                                island_popup_open = false;
-                                let _ = island_popup.set_visible(false);
-                            }
-                        }
+                    // Paused media keeps its session (last_audio_tab_id) so the
+                    // dynamic island pill, popup, and Windows SMTC stay usable.
+                    sync_media_controller(&mut media, &manager, &audio_stack, last_audio_tab_id);
+                    sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
+                    if island_popup_open
+                        && !media_session_active(&manager, &audio_stack, last_audio_tab_id)
+                    {
+                        island_popup_open = false;
+                        let _ = island_popup.set_visible(false);
                     }
-                    sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
                     sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
             }
@@ -2099,23 +2176,24 @@ fn main() -> wry::Result<()> {
                 title,
                 artist,
                 artwork,
+                has_media,
+                ended,
             }) => {
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
-                    let is_playing = if let Some(tab) = manager.tabs.get_mut(idx) {
-                        tab.media_title = title.clone();
-                        tab.media_artist = artist.clone();
-                        tab.media_artwork = artwork.clone();
-                        tab.is_playing_audio
-                    } else {
-                        false
-                    };
-                    if is_playing
-                        && audio_stack.last().copied() == Some(tab_id)
-                        && let Some(mc) = &mut media
+                    if let Some(tab) = manager.tabs.get_mut(idx) {
+                        tab.media_title = title;
+                        tab.media_artist = artist;
+                        tab.media_artwork = artwork;
+                        tab.has_media = has_media;
+                        tab.media_ended = ended;
+                    }
+                    sync_media_controller(&mut media, &manager, &audio_stack, last_audio_tab_id);
+                    sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
+                    if island_popup_open
+                        && !media_session_active(&manager, &audio_stack, last_audio_tab_id)
                     {
-                        let art = (!artwork.is_empty()).then_some(artwork.as_str());
-                        mc.update(true, &title, &artist, art);
-                        sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
+                        island_popup_open = false;
+                        let _ = island_popup.set_visible(false);
                     }
                 }
             }
@@ -2142,14 +2220,23 @@ fn main() -> wry::Result<()> {
                     let js = match cmd {
                         MediaCommand::Play => {
                             r#"(() => {
-                              const m = document.querySelector('video, audio');
-                              if (m) m.play().catch(() => {});
-                              else document.querySelector('.ytp-play-button')?.click();
+                              const all = Array.from(document.querySelectorAll('video, audio'));
+                              const m = all.find(e => !e.paused && !e.ended)
+                                || all.find(e => !e.ended && e.currentTime > 0)
+                                || all.find(e => !e.ended)
+                                || all[0];
+                              const btn = document.querySelector('.ytp-play-button');
+                              if (m) {
+                                const p = m.play();
+                                if (p && p.catch) p.catch(() => { if (btn) btn.click(); });
+                              } else if (btn) {
+                                btn.click();
+                              }
                             })();"#
                         }
                         MediaCommand::Pause => {
                             r#"(() => {
-                              document.querySelectorAll('video, audio').forEach(m => m.pause());
+                              document.querySelectorAll('video, audio').forEach(m => { if (!m.paused) m.pause(); });
                             })();"#
                         }
                         MediaCommand::Next => {

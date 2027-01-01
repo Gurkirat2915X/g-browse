@@ -262,7 +262,8 @@ const SHORTCUT_SCRIPT_TEMPLATE: &str = r#"
     }
   }, { passive: true });
 
-  // Report actual media title/artist/artwork for Windows Now Playing (SMTC).
+  // Report actual media title/artist/artwork for Windows Now Playing (SMTC)
+  // plus resumable-media state so paused playback stays controllable.
   let lastMetaKey = "";
   const pickArtwork = () => {
     // On YouTube, always use the guaranteed real JPEG thumbnail endpoint
@@ -295,14 +296,32 @@ const SHORTCUT_SCRIPT_TEMPLATE: &str = r#"
 
   const reportMediaMeta = () => {
     try {
-      if (document.hidden && !document.querySelector("video, audio")) return;
+      const medias = Array.from(document.querySelectorAll("video, audio"));
       const meta = navigator.mediaSession?.metadata;
-      if (!meta && !document.querySelector("video, audio")) return;
+      if (document.hidden && medias.length === 0) return;
+      if (!meta && medias.length === 0) {
+        // Page no longer holds any media: clear a stale paused session.
+        if (lastMetaKey !== "none") {
+          lastMetaKey = "none";
+          sendMsg({
+            type: "media_meta",
+            title: "",
+            artist: "",
+            artwork: "",
+            has_media: false,
+            ended: true,
+            token: IPC_TOKEN,
+          });
+        }
+        return;
+      }
       const title = meta?.title || document.title || "";
       const artist = meta?.artist || "";
       const artwork = pickArtwork();
-      if (!title && !artwork) return;
-      const key = title + "|" + artist + "|" + artwork;
+      const hasMedia = medias.length > 0;
+      const ended = hasMedia && medias.every((m) => m.ended);
+      if (!title && !artwork && !hasMedia) return;
+      const key = title + "|" + artist + "|" + artwork + "|" + hasMedia + "|" + ended;
       if (key === lastMetaKey) return;
       lastMetaKey = key;
       sendMsg({
@@ -310,12 +329,17 @@ const SHORTCUT_SCRIPT_TEMPLATE: &str = r#"
         title,
         artist,
         artwork,
+        has_media: hasMedia,
+        ended,
         token: IPC_TOKEN,
       });
     } catch (_) {}
   };
 
   setInterval(reportMediaMeta, 1500);
+  for (const ev of ["play", "pause", "ended", "emptied", "loadedmetadata"]) {
+    document.addEventListener(ev, reportMediaMeta, true);
+  }
 })();
 "#;
 
@@ -355,6 +379,12 @@ pub struct Tab {
     pub title: String,
     pub is_loading: bool,
     pub is_playing_audio: bool,
+    /// True while the page reports at least one `<video>`/`<audio>` element or
+    /// active media-session metadata (used to keep paused media controllable).
+    pub has_media: bool,
+    /// True when every media element has ended (or media disappeared), so a
+    /// paused session should no longer be offered.
+    pub media_ended: bool,
     pub is_muted: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -726,6 +756,8 @@ impl TabManager {
             title,
             is_loading: false,
             is_playing_audio: false,
+            has_media: false,
+            media_ended: false,
             is_muted: false,
             can_go_back: false,
             can_go_forward: false,
@@ -783,6 +815,11 @@ impl TabManager {
             }
             if tab.webview.is_some() && now.duration_since(tab.last_active) >= max_idle {
                 tab.webview = None;
+                tab.media_title.clear();
+                tab.media_artist.clear();
+                tab.media_artwork.clear();
+                tab.has_media = false;
+                tab.media_ended = false;
             }
         }
     }
@@ -1001,11 +1038,18 @@ impl TabManager {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
+                            let has_media = val
+                                .get("has_media")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let ended = val.get("ended").and_then(Value::as_bool).unwrap_or(false);
                             let _ = ipc_proxy.send_event(UserEvent::TabMediaMeta {
                                 tab_id,
                                 title,
                                 artist,
                                 artwork,
+                                has_media,
+                                ended,
                             });
                         }
                         _ => {}

@@ -1,7 +1,9 @@
 //! Pure-Rust GitHub Releases updater powered by `ureq` + `sha2` (all verification happens
 //! in-process; no `curl.exe`/`certutil` subprocesses).
 //!
-//! - Checks GitHub Releases silently on startup and from Settings.
+//! - Checks GitHub Releases silently on startup (throttled to once every 24 hours by
+//!   `update-check.json`) and on demand from Settings (manual checks always bypass the
+//!   throttle). Incognito never reads or writes the throttle state.
 //! - Streams `g-browse.exe` into a `g-browse.exe.new.part` staging file under a hard
 //!   200 MB size cap, then verifies its SHA-256 against the published
 //!   `g-browse.exe.sha256` asset. Verification is fail-closed: a missing checksum
@@ -17,8 +19,9 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tao::event_loop::EventLoopProxy;
@@ -28,8 +31,65 @@ use crate::UserEvent;
 pub const RELEASE_REPO: &str = "Gurkirat2915X/g-browse";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Minimum interval between automatic (startup) GitHub update checks.
+pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
 /// Hard cap for the downloaded update binary: 200 MB.
 const MAX_EXE_BYTES: u64 = 200 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct UpdateCheckState {
+    checked_at: Option<u64>,
+}
+
+fn update_check_path() -> std::path::PathBuf {
+    crate::storage::app_data_dir().join("update-check.json")
+}
+
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_check_state(path: &Path) -> UpdateCheckState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_check_state(path: &Path, state: &UpdateCheckState) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = crate::gshield::write_atomic(path, json.as_bytes());
+    }
+}
+
+/// True when a startup check is due: never checked, older than the 24-hour
+/// interval, or the wall clock moved backwards (treated as stale so checks
+/// resume instead of being suppressed indefinitely).
+fn check_due(state: &UpdateCheckState, now: u64) -> bool {
+    match state.checked_at {
+        None => true,
+        Some(last) => now < last || now.saturating_sub(last) >= UPDATE_CHECK_INTERVAL_SECS,
+    }
+}
+
+/// Records the attempt timestamp before hitting the network so failed attempts
+/// (rate limits, offline) still throttle the next startup.
+fn record_check_attempt(path: &Path) {
+    save_check_state(
+        path,
+        &UpdateCheckState {
+            checked_at: Some(now_secs()),
+        },
+    );
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -420,8 +480,31 @@ fn stage_download(info: &ReleaseInfo) -> Result<(), String> {
 
 /// Checks GitHub Releases on a background thread and silently downloads & verifies
 /// the newer `g-browse.exe` to `g-browse.exe.new` so it applies automatically on restart.
-pub fn check_and_stage_update_async(proxy: EventLoopProxy<UserEvent>, report_errors: bool) {
+///
+/// - `report_errors = true` forces a manual check (bypasses the 24-hour throttle)
+///   and reports every outcome to Settings.
+/// - `persist_state` controls whether `update-check.json` is read/written; Incognito
+///   passes `false` so it never touches disk.
+pub fn check_and_stage_update_async(
+    proxy: EventLoopProxy<UserEvent>,
+    report_errors: bool,
+    persist_state: bool,
+) {
+    let force = report_errors;
+    if !force && persist_state {
+        let path = update_check_path();
+        if !check_due(&load_check_state(&path), now_secs()) {
+            return;
+        }
+    }
     std::thread::spawn(move || {
+        let path = update_check_path();
+        if !force && persist_state && !check_due(&load_check_state(&path), now_secs()) {
+            return;
+        }
+        if persist_state {
+            record_check_attempt(&path);
+        }
         let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
         let status = match http_get_bytes(&url, 10) {
             Ok((404, _)) => Some(UpdateStatus::UpToDate),
@@ -685,5 +768,80 @@ mod tests {
         path.push("g-browse-updater-test-nonexistent-7f3a1c.tmp");
         let _ = fs::remove_file(&path);
         assert!(sha256_of_file(&path).is_err());
+    }
+
+    // ---- timestamp-based check throttle ----
+
+    #[test]
+    fn check_due_respects_24_hour_window() {
+        assert_eq!(UPDATE_CHECK_INTERVAL_SECS, 86_400);
+        let now = 1_800_000_000u64;
+        assert!(check_due(&UpdateCheckState::default(), now));
+        assert!(!check_due(
+            &UpdateCheckState {
+                checked_at: Some(now)
+            },
+            now
+        ));
+        assert!(!check_due(
+            &UpdateCheckState {
+                checked_at: Some(now - 23 * 3600)
+            },
+            now
+        ));
+        assert!(!check_due(
+            &UpdateCheckState {
+                checked_at: Some(now - UPDATE_CHECK_INTERVAL_SECS + 1)
+            },
+            now
+        ));
+        assert!(check_due(
+            &UpdateCheckState {
+                checked_at: Some(now - UPDATE_CHECK_INTERVAL_SECS)
+            },
+            now
+        ));
+        // Clock moved backwards: treat as stale so checks resume.
+        assert!(check_due(
+            &UpdateCheckState {
+                checked_at: Some(now + 500)
+            },
+            now
+        ));
+    }
+
+    #[test]
+    fn update_check_state_persists_and_recovers() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("g-browse-update-check-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("update-check.json");
+
+        // Missing file => due.
+        assert!(check_due(&load_check_state(&path), 100));
+
+        // Round-trip persists checked_at.
+        save_check_state(
+            &path,
+            &UpdateCheckState {
+                checked_at: Some(12_345),
+            },
+        );
+        let loaded = load_check_state(&path);
+        assert_eq!(loaded.checked_at, Some(12_345));
+        assert!(!check_due(&loaded, 12_345 + 60));
+        assert!(check_due(&loaded, 12_345 + UPDATE_CHECK_INTERVAL_SECS));
+
+        // Corrupt file falls back to default => due.
+        fs::write(&path, b"not json").unwrap();
+        assert!(check_due(&load_check_state(&path), 100));
+
+        // Recording an attempt writes a fresh timestamp.
+        record_check_attempt(&path);
+        let fresh = load_check_state(&path);
+        assert!(fresh.checked_at.is_some_and(|at| at > 0));
+        assert!(!check_due(&fresh, now_secs()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

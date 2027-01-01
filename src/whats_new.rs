@@ -2,6 +2,7 @@
 //! as Markdown in Settings.
 
 use std::fs;
+use std::path::Path;
 use std::thread;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,9 @@ use tao::event_loop::EventLoopProxy;
 use crate::UserEvent;
 use crate::gshield::write_atomic;
 use crate::storage::app_data_dir;
-use crate::updater::{CURRENT_VERSION, RELEASE_REPO, http_get_bytes};
+use crate::updater::{
+    CURRENT_VERSION, RELEASE_REPO, UPDATE_CHECK_INTERVAL_SECS, http_get_bytes, now_secs,
+};
 
 const MAX_RELEASES: usize = 10;
 const MAX_BODY_BYTES: usize = 200_000;
@@ -26,8 +29,10 @@ pub struct ReleaseNote {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
 struct CacheFile {
     releases: Vec<ReleaseNote>,
+    fetched_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -51,24 +56,55 @@ fn current_tag() -> String {
     format!("v{CURRENT_VERSION}")
 }
 
-fn load_cache() -> Vec<ReleaseNote> {
-    let Ok(raw) = fs::read_to_string(cache_path()) else {
-        return Vec::new();
+/// True when a cached refresh is still within the 24-hour throttle window.
+/// A missing timestamp or a timestamp in the future (clock skew) counts as
+/// stale so the cache gets refreshed.
+fn cache_fresh(fetched_at: Option<u64>, now: u64) -> bool {
+    match fetched_at {
+        Some(at) => now >= at && now.saturating_sub(at) < UPDATE_CHECK_INTERVAL_SECS,
+        None => false,
+    }
+}
+
+fn read_cache_file(path: &Path) -> CacheFile {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return CacheFile::default();
     };
-    serde_json::from_str::<CacheFile>(&raw)
-        .map(|c| c.releases)
-        .unwrap_or_default()
+    serde_json::from_str::<CacheFile>(&raw).unwrap_or_default()
+}
+
+fn write_cache_file(path: &Path, cache: &CacheFile) {
+    if let Some(parent) = path.parent()
+        && !parent.exists()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cache) {
+        let _ = write_atomic(path, json.as_bytes());
+    }
+}
+
+fn load_cache() -> Vec<ReleaseNote> {
+    read_cache_file(&cache_path()).releases
 }
 
 fn save_cache(releases: &[ReleaseNote]) {
-    if !whats_new_dir().exists() && fs::create_dir_all(whats_new_dir()).is_err() {
-        return;
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&CacheFile {
-        releases: releases.to_vec(),
-    }) {
-        let _ = write_atomic(&cache_path(), json.as_bytes());
-    }
+    write_cache_file(
+        &cache_path(),
+        &CacheFile {
+            releases: releases.to_vec(),
+            fetched_at: Some(now_secs()),
+        },
+    );
+}
+
+/// Records a refresh attempt timestamp without discarding any existing cached
+/// releases, so failed attempts (rate limits, offline) still throttle startup.
+fn record_refresh_attempt_at(path: &Path, now: u64) {
+    let mut cache = read_cache_file(path);
+    cache.fetched_at = Some(now);
+    write_cache_file(path, &cache);
 }
 
 fn load_seen_version() -> String {
@@ -219,10 +255,23 @@ pub fn mark_seen() -> Value {
     compute_state()
 }
 
-/// Refreshes the cached release notes from GitHub in the background. When
-/// `persist` is false (Incognito) the cache is never written.
+/// Refreshes the cached release notes from GitHub in the background.
+///
+/// - Skipped entirely when `persist` is false (Incognito): private sessions
+///   never touch disk or the network.
+/// - Throttled to once every 24 hours via `CacheFile.fetched_at`.
+/// - The attempt timestamp is recorded before the request, preserving existing
+///   cached releases if the request fails.
 pub fn refresh_async(proxy: EventLoopProxy<UserEvent>, persist: bool) {
+    if !persist {
+        return;
+    }
+    let cache = read_cache_file(&cache_path());
+    if cache_fresh(cache.fetched_at, now_secs()) {
+        return;
+    }
     thread::spawn(move || {
+        record_refresh_attempt_at(&cache_path(), now_secs());
         let url =
             format!("https://api.github.com/repos/{RELEASE_REPO}/releases?per_page={MAX_RELEASES}");
         let Ok((code, bytes)) = http_get_bytes(&url, 10) else {
@@ -235,13 +284,8 @@ pub fn refresh_async(proxy: EventLoopProxy<UserEvent>, persist: bool) {
         if notes.is_empty() {
             return;
         }
-        let mut merged = seed_from_last_notes(notes);
-        if persist {
-            save_cache(&merged);
-        } else {
-            merged.clear();
-            return;
-        }
+        let merged = seed_from_last_notes(notes);
+        save_cache(&merged);
         let _ = proxy.send_event(UserEvent::WhatsNewUpdated);
     });
 }
@@ -296,5 +340,46 @@ mod tests {
         let notes = parse_releases_json(raw.as_bytes());
         assert_eq!(notes.len(), 1);
         assert!(notes[0].body.is_char_boundary(notes[0].body.len()));
+    }
+
+    #[test]
+    fn cache_freshness_respects_24_hour_window() {
+        let now = 1_800_000_000u64;
+        assert!(!cache_fresh(None, now));
+        assert!(cache_fresh(Some(now), now));
+        assert!(cache_fresh(Some(now - 23 * 3600), now));
+        assert!(!cache_fresh(Some(now - 24 * 3600), now));
+        assert!(!cache_fresh(Some(now + 100), now));
+    }
+
+    #[test]
+    fn legacy_cache_without_fetched_at_loads_and_refreshes() {
+        let dir =
+            std::env::temp_dir().join(format!("g-browse-whats-new-legacy-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("releases.json");
+        fs::write(
+            &path,
+            r#"{"releases":[{"tag":"v0.1.0","name":"Old","url":"","published_at":"","body":"notes"}]}"#,
+        )
+        .unwrap();
+        let cache = read_cache_file(&path);
+        assert_eq!(cache.releases.len(), 1);
+        assert_eq!(cache.fetched_at, None);
+        assert!(!cache_fresh(cache.fetched_at, 1_800_000_000));
+
+        // Recording an attempt while throttled keeps existing releases.
+        record_refresh_attempt_at(&path, 1_800_000_000);
+        let cache = read_cache_file(&path);
+        assert_eq!(cache.releases.len(), 1);
+        assert_eq!(cache.releases[0].tag, "v0.1.0");
+        assert_eq!(cache.fetched_at, Some(1_800_000_000));
+        assert!(cache_fresh(cache.fetched_at, 1_800_000_000 + 60));
+        assert!(!cache_fresh(
+            cache.fetched_at,
+            1_800_000_000 + UPDATE_CHECK_INTERVAL_SECS
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -97,18 +97,15 @@ impl MediaController {
         use windows::Media::{MediaPlaybackStatus, MediaPlaybackType};
         use windows_core::HSTRING;
 
-        // Deliberate trade-off: disabling SMTC while paused removes G-browse
-        // from the Windows Now Playing flyout, but hardware media keys go dead.
-        let _ = self.smtc.SetIsEnabled(is_playing);
+        // Keep SMTC enabled while paused so G-browse stays in the Windows Now
+        // Playing flyout and hardware media keys can resume playback. Only
+        // `clear()` disables SMTC once there is no media session at all.
+        let _ = self.smtc.SetIsEnabled(true);
         let _ = self.smtc.SetPlaybackStatus(if is_playing {
             MediaPlaybackStatus::Playing
         } else {
             MediaPlaybackStatus::Paused
         });
-
-        if !is_playing {
-            return;
-        }
 
         if let Ok(updater) = self.smtc.DisplayUpdater() {
             let _ = updater.SetType(MediaPlaybackType::Music);
@@ -181,6 +178,13 @@ impl MediaController {
 
             let _ = updater.Update();
         }
+    }
+
+    /// Ends the media session (tab closed, navigated away, or media ended).
+    pub fn clear(&mut self) {
+        use windows::Media::MediaPlaybackStatus;
+        let _ = self.smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+        let _ = self.smtc.SetIsEnabled(false);
     }
 
     pub fn set_artwork_path(&mut self, url: String, path: std::path::PathBuf) {
@@ -315,6 +319,8 @@ impl MediaController {
         _artwork_url: Option<&str>,
     ) {
     }
+
+    pub fn clear(&mut self) {}
 
     pub fn set_artwork_path(&mut self, _url: String, _path: std::path::PathBuf) {}
 }
