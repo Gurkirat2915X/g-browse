@@ -9,6 +9,20 @@ use crate::gshield::{GShieldEngine, extract_host};
 use crate::storage::SavedTab;
 use crate::{UserEvent, content_rect};
 
+/// Opt-in WebView2 remote debugging port for an environment, driven by an
+/// environment variable. Unset in normal use; used by automated smoke tests.
+pub fn debug_port_builder<'a>(builder: WebViewBuilder<'a>, env_var: &str) -> WebViewBuilder<'a> {
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewBuilderExtWindows;
+        if let Ok(port) = std::env::var(env_var) {
+            return builder.with_additional_browser_args(format!("--remote-debugging-port={port}"));
+        }
+    }
+    let _ = env_var;
+    builder
+}
+
 /// Injected into content pages so shortcuts, click-away popup closing,
 /// media metadata reporting, and hover link preview all work seamlessly.
 const SHORTCUT_SCRIPT: &str = r#"
@@ -782,6 +796,10 @@ impl TabManager {
         } else {
             builder.with_url(&initial_url)
         };
+        // Opt-in remote debugging for the content-tab WebView2 environment
+        // (separate user-data folder from toolbar/popups, so it needs its own
+        // port). Used by automated smoke tests; unset in normal use.
+        let builder = debug_port_builder(builder, "GBROWSE_REMOTE_DEBUGGING_PORT");
         let builder = builder
             .with_bounds(bounds)
             .with_initialization_script(SHORTCUT_SCRIPT);
@@ -875,6 +893,8 @@ impl TabManager {
                         | Some("gshield_remove_site_rule")
                         | Some("gshield_clear_log")
                         | Some("open_external_url")
+                        | Some("request_whats_new")
+                        | Some("whats_new_seen")
                             if is_embedded_settings =>
                         {
                             let _ =

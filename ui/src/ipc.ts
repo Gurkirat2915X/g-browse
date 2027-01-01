@@ -77,6 +77,70 @@ export interface SettingsData {
   downloads_dir: string;
 }
 
+export interface GShieldFeatureToggles {
+  network: boolean;
+  cosmetic: boolean;
+  scriptlets: boolean;
+  redirect: boolean;
+  removeparam: boolean;
+}
+
+export interface GShieldSubscription {
+  id: string;
+  title: string;
+  url: string;
+  enabled: boolean;
+  rules: number;
+  last_updated?: number | null;
+  error?: string | null;
+}
+
+export interface GShieldSiteRule {
+  host: string;
+  selector: string;
+}
+
+export interface GShieldLogEntry {
+  ts: number;
+  tab_id: number;
+  page_host: string;
+  url: string;
+  resource_type: string;
+  action: "blocked" | "redirected" | string;
+  rule?: string | null;
+  source?: string | null;
+}
+
+export interface GShieldState {
+  global_enabled: boolean;
+  features: GShieldFeatureToggles;
+  allowlist: string[];
+  rules: number;
+  subscriptions: GShieldSubscription[];
+  lists_auto_update: boolean;
+  lists_update_interval_hours: number;
+  custom_rules: string;
+  site_rules: GShieldSiteRule[];
+  updating: boolean;
+  log: GShieldLogEntry[];
+}
+
+export interface ReleaseNote {
+  tag: string;
+  name: string;
+  url: string;
+  published_at: string;
+  body: string;
+}
+
+export interface WhatsNewState {
+  current_version: string;
+  seen_version: string;
+  is_new: boolean;
+  releases: ReleaseNote[];
+  has_current: boolean;
+}
+
 export interface UpdateState {
   status: "idle" | "checking" | "up_to_date" | "downloading" | "ready" | "error";
   tag?: string;
@@ -136,6 +200,23 @@ export type OutboundMessage =
   | { type: "restart_to_update" }
   | { type: "toggle_gshield_global" }
   | { type: "open_filters" }
+  | { type: "gshield_set_feature"; name: keyof GShieldFeatureToggles; enabled: boolean }
+  | { type: "gshield_add_allowlist"; host: string }
+  | { type: "gshield_remove_allowlist"; host: string }
+  | { type: "gshield_set_list_enabled"; id: string; enabled: boolean }
+  | { type: "gshield_add_subscription"; title: string; url: string }
+  | { type: "gshield_remove_subscription"; id: string }
+  | { type: "gshield_update_lists" }
+  | { type: "gshield_set_auto_update"; enabled: boolean }
+  | { type: "gshield_set_update_interval"; hours: number }
+  | { type: "gshield_save_custom_rules"; text: string }
+  | { type: "gshield_remove_site_rule"; host: string; selector: string }
+  | { type: "gshield_clear_log" }
+  | { type: "gshield_pick_element" }
+  | { type: "gshield_request_log" }
+  | { type: "open_external_url"; url: string }
+  | { type: "request_whats_new" }
+  | { type: "whats_new_seen" }
   | { type: "suggest"; query: string }
   | { type: "find"; query: string; backwards: boolean }
   | { type: "toolbar_height"; height: number }
@@ -156,6 +237,9 @@ declare global {
     __gbrowseSetNavState?: (canGoBack: boolean, canGoForward: boolean) => void;
     __gbrowseSetIncognito?: (incognito: boolean) => void;
     __gbrowseSetSettingsData?: (data: SettingsData) => void;
+    __gbrowseSetGShieldState?: (state: GShieldState) => void;
+    __gbrowseSetWhatsNew?: (state: WhatsNewState) => void;
+    __gshieldSetLog?: (entries: GShieldLogEntry[]) => void;
     __gbrowseSetUpdateState?: (state: UpdateState) => void;
     __gbrowseSetNowPlaying?: (data: NowPlayingData) => void;
     __gbrowseSetAudioBands?: (bands: number[]) => void;

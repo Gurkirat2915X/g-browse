@@ -11,20 +11,26 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Shield,
+  Sparkles,
   Trash2,
 } from "lucide-solid";
+import { GShieldSettings } from "./components/GShieldSettings";
 import { Logo } from "./components/Logo";
+import { WhatsNewPage } from "./components/WhatsNewPage";
 import {
   postIpc,
   type BookmarkItem,
+  type GShieldState,
   type HistoryItem,
   type SettingsData,
   type UpdateState,
+  type WhatsNewState,
 } from "./ipc";
 
-type Section = "settings" | "history" | "bookmarks";
+type Section = "settings" | "gshield" | "history" | "bookmarks" | "whatsnew";
 const PAGE_SIZE = 20;
-const FALLBACK_VERSION = "0.1.1";
+const FALLBACK_VERSION = "0.2.0";
 
 const btnClass =
   "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-input bg-bg-input px-3 text-xs font-semibold text-text transition-colors hover:enabled:bg-bg-hover disabled:cursor-default disabled:opacity-45";
@@ -233,7 +239,10 @@ export function SettingsApp() {
     downloads_dir: "",
   });
   const [update, setUpdate] = createSignal<UpdateState>({ status: "idle" });
+  const [gshieldState, setGShieldState] = createSignal<GShieldState | null>(null);
+  const [whatsNew, setWhatsNew] = createSignal<WhatsNewState | null>(null);
   let updateTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoOpenedWhatsNew = false;
 
   const [historyQuery, setHistoryQuery] = createSignal("");
   const [newestFirst, setNewestFirst] = createSignal(true);
@@ -275,11 +284,23 @@ export function SettingsApp() {
     window.__gbrowseSetSettingsData = (payload) => {
       if (payload) setData(payload);
     };
+    window.__gbrowseSetGShieldState = (state) => {
+      if (state) setGShieldState(state);
+    };
+    window.__gbrowseSetWhatsNew = (state) => {
+      if (!state) return;
+      setWhatsNew(state);
+      if (state.is_new && !autoOpenedWhatsNew) {
+        autoOpenedWhatsNew = true;
+        setSection("whatsnew");
+      }
+    };
     window.__gbrowseSetUpdateState = (state) => {
       clearTimeout(updateTimer);
       if (state) setUpdate(state);
     };
     postIpc({ type: "request_settings_data" });
+    postIpc({ type: "request_whats_new" });
   });
 
   const navBtnClass = (active: boolean) =>
@@ -301,6 +322,10 @@ export function SettingsApp() {
           <Settings size={15} stroke-width={2} />
           Settings
         </button>
+        <button type="button" class={navBtnClass(section() === "gshield")} onClick={() => setSection("gshield")}>
+          <Shield size={15} stroke-width={2} />
+          G-Shield
+        </button>
         <button type="button" class={navBtnClass(section() === "history")} onClick={() => setSection("history")}>
           <History size={15} stroke-width={2} />
           History
@@ -308,6 +333,13 @@ export function SettingsApp() {
         <button type="button" class={navBtnClass(section() === "bookmarks")} onClick={() => setSection("bookmarks")}>
           <Bookmark size={15} stroke-width={2} />
           Bookmarks
+        </button>
+        <button type="button" class={navBtnClass(section() === "whatsnew")} onClick={() => setSection("whatsnew")}>
+          <Sparkles size={15} stroke-width={2} />
+          <span class="flex-1 text-left">What's New</span>
+          <Show when={whatsNew()?.is_new}>
+            <span class="h-2 w-2 rounded-full bg-accent" title="New in this version" />
+          </Show>
         </button>
       </aside>
 
@@ -383,33 +415,6 @@ export function SettingsApp() {
 
             <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
               <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span class="text-[13px] font-semibold text-text-strong">G-Shield Shield</span>
-                <span class="text-[11px] text-text-muted">
-                  {data().gshield_enabled !== false
-                    ? `Enabled · ${data().gshield_rules} active rules`
-                    : "Disabled globally"}
-                </span>
-              </div>
-              <button
-                type="button"
-                class="relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none transition-colors after:absolute after:top-[3px] after:h-[18px] after:w-[18px] after:rounded-full after:bg-white after:shadow after:transition-[left] after:content-['']"
-                classList={{
-                  "bg-shield-on after:left-[23px]": data().gshield_enabled !== false,
-                  "bg-border-input after:left-[3px]": data().gshield_enabled === false,
-                }}
-                title="Toggle G-Shield Shield globally"
-                onClick={() => {
-                  setData((prev) => ({
-                    ...prev,
-                    gshield_enabled: prev.gshield_enabled === false,
-                  }));
-                  postIpc({ type: "toggle_gshield_global" });
-                }}
-              />
-            </div>
-
-            <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
-              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                 <span class="text-[13px] font-semibold text-text-strong">Downloads</span>
                 <span class="truncate text-[11px] text-text-muted">
                   {data().downloads_dir || "Default Downloads folder"}
@@ -435,6 +440,14 @@ export function SettingsApp() {
               <span class="text-[11px] text-text-muted">On</span>
             </div>
           </div>
+        </Show>
+
+        <Show when={section() === "gshield"}>
+          <GShieldSettings state={gshieldState} />
+        </Show>
+
+        <Show when={section() === "whatsnew"}>
+          <WhatsNewPage state={whatsNew} />
         </Show>
 
         <Show when={section() === "history"}>

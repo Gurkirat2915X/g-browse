@@ -30,6 +30,12 @@ jobs:
           $ver = $tag.TrimStart('v', 'V')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          # Publish the annotated tag message as the GitHub Release body so
+          # the in-app What's New page has Markdown release notes.
+          $body = (git for-each-ref "refs/tags/$tag" --format='%(contents)') -join "`n"
+          "body<<__GBROWSE_RELEASE_BODY__" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $body | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "__GBROWSE_RELEASE_BODY__" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -76,6 +82,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          body: ${{ steps.meta.outputs.body }}
           files: |
             target/release/g-browse.exe
             target/release/g-browse.exe.sha256

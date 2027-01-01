@@ -1,7 +1,7 @@
 {
   "name": "g-browse-ui",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "build:toolbar": "vite build --mode toolbar",
@@ -14,7 +14,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "dompurify": "^3.5.3",
     "lucide-solid": "^1.96.0",
+    "marked": "^18.4.5",
     "solid-js": "^1.9.5"
   },
   "devDependencies": {

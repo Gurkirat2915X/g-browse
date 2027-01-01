@@ -4,7 +4,7 @@
   <p>A lightweight, fast desktop web browser built with Rust, SolidJS, TypeScript, and Tailwind CSS v4.</p>
   <p>
     <a href="https://github.com/Gurkirat2915X/g-browse/releases/latest">
-      <img src="https://img.shields.io/badge/release-v0.1.1-2563eb?style=flat-square" alt="Release v0.1.1" />
+      <img src="https://img.shields.io/badge/release-v0.2.0-2563eb?style=flat-square" alt="Release v0.2.0" />
     </a>
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0f172a?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/rust-2024-ea580c?style=flat-square" alt="Rust 2024" />
@@ -30,8 +30,8 @@
 
 Download the latest release from the [Releases page](https://github.com/Gurkirat2915X/g-browse/releases/latest):
 
-- **Installer (recommended):** `g-browse-0.1.1-setup-x64.exe` — installs per-user into `%LOCALAPPDATA%\Programs\G-browse` with no administrator prompt. Adds Start Menu shortcuts (including **Incognito**) and an optional Desktop shortcut.
-- **Portable:** `g-browse-v0.1.1-windows-x64.zip` — extract and run `g-browse.exe`.
+- **Installer (recommended):** `g-browse-0.2.0-setup-x64.exe` — installs per-user into `%LOCALAPPDATA%\Programs\G-browse` with no administrator prompt. Adds Start Menu shortcuts (including **Incognito**) and an optional Desktop shortcut.
+- **Portable:** `g-browse-v0.2.0-windows-x64.zip` — extract and run `g-browse.exe`.
 
 > **Note:** Binaries are currently unsigned, so Windows SmartScreen may show a warning on first launch. Choose **More info → Run anyway** if you trust the build.
 
@@ -39,10 +39,12 @@ Download the latest release from the [Releases page](https://github.com/Gurkirat
 
 ## Features
 
-- **Fast, lightweight footprint** — native Rust host with embedded single-file UI bundles (`~1.4 MB` stripped release binary).
+- **Fast, lightweight footprint** — native Rust host with embedded single-file UI bundles (`~5 MB` stripped release binary including the ad-block engine and bundled scriptlet resources).
 - **Frameless modern UI** — custom tab strip, integrated window controls, automatic OS Light / Dark theme, and a matching boot splash screen.
 - **Smooth multi-tab browsing** — lazy session restore, drag-to-reorder tabs, middle-click to close, tab favicons, click-to-mute speaker icon, hover link previews, and automatic hibernation for silent inactive tabs after 30 minutes.
-- **G-block Shield** (<img src="assets/g-block.svg" alt="G-block" width="14" height="14" /> built-in) — 3-layer ad and tracker blocker with network filtering, cosmetic CSS rules, scriptlet shield, global ON/OFF toggle, and per-site controls.
+- **G-Shield** (<img src="assets/g-shield.svg" alt="G-Shield" width="14" height="14" /> built-in) — ad, tracker & annoyances blocker powered by the `adblock` engine (EasyList syntax): EasyList + EasyPrivacy subscriptions with auto-update, cosmetic filtering, uBlock scriptlet support, `$redirect` stubs, `$removeparam` URL cleaning, element picker, blocked-request log, custom rules editor, per-site allowlist, live layer toggles, and a full settings control center.
+- **What's New** — update changelog rendered from GitHub Releases (Markdown) in Settings, opened automatically after an update.
+- **Profile-aware data layout** — G-Shield keeps its settings, lists and rules under `%LOCALAPPDATA%\g-browse\g-shield` (migrating legacy `g-block` data automatically).
 - **Live Media Controls (Dynamic Island)** — compact toolbar pill that appears only while audio is playing, expands to show artwork and playback controls, drives real-time frequency-band bars via Windows WASAPI loopback FFT, and integrates with the native Windows Now Playing overlay.
 - **Downloads manager** — Save As dialog, multiple concurrent downloads with live progress/speed and cancel button, plus quick access to the last 3 completed downloads.
 - **Incognito Mode** — dedicated purple-themed private browsing windows that don't save history or cookies.
@@ -118,27 +120,41 @@ iscc installer\g-browse.iss
 
 ```text
 g-browse/
-├── assets/                 # Logo SVG, G-block SVG, app icons, splash screen & app.rc
+├── assets/                 # Logo SVG, G-Shield SVG, app icons, splash screen, G-Shield resources & app.rc
+├── scripts/                # build-ubo-resources.mjs (uBlock Origin resource pack generator)
 ├── installer/              # Inno Setup script (g-browse.iss)
 ├── src/
 │   ├── main.rs             # Window, layout, IPC bridge, shortcuts, popups
 │   ├── tabs.rs             # Multi-tab manager, lazy load, hibernation, SPA URL sync
 │   ├── storage.rs          # Background disk writer for session, history & bookmarks
-│   ├── adblock/            # G-block engine (mod.rs, rules.rs, windows.rs)
+│   ├── gshield/            # G-Shield engine (mod, engine, lists, log, resources, inject, rules, windows)
+│   ├── whats_new.rs        # GitHub release notes cache for the What's New page
 │   ├── audio_meter.rs      # Real-time WASAPI loopback + radix-2 FFT band analyzer
 │   ├── downloads.rs        # Download manager & native Save As dialog
 │   ├── media.rs            # Native Windows SMTC Now Playing controller
 │   └── updater.rs          # GitHub Releases updater with SHA-256 verification
 └── ui/                     # SolidJS + TypeScript + Vite + Tailwind CSS v4
     ├── src/
-    │   ├── components/     # TabStrip, NavBar, DynamicIslandPill/Menu, GBlockMenu, DownloadsMenu, FindBar, Suggestions
-    │   ├── styles/         # Tailwind v4 theme tokens & keyframes
+    │   ├── components/     # TabStrip, NavBar, GShieldMenu, GShieldSettings, WhatsNewPage, DynamicIsland*, DownloadsMenu, FindBar, Suggestions
+    │   ├── styles/         # Tailwind v4 theme tokens, What's New Markdown styles & keyframes
     │   ├── ipc.ts          # Typed Rust ↔ UI bridge
     │   ├── ToolbarApp.tsx
     │   ├── HomeApp.tsx
     │   └── SettingsApp.tsx
     └── dist/               # Single-file HTML bundles embedded into the binary
 ```
+
+---
+
+## License
+
+G-browse is licensed under the **GNU General Public License v3.0 or later** (see `LICENSE`).
+
+G-Shield bundles scriptlet and redirect resources derived from
+[uBlock Origin](https://github.com/gorhill/uBlock) 1.78.2 (GPL-3.0-or-later, see
+`assets/gshield/UBO-LICENSE.txt`) and uses the
+[`adblock`](https://github.com/brave/adblock-rust) crate (MPL-2.0). See
+`assets/gshield/README.md` for the pinned resource sources and regeneration steps.
 
 ---
 

@@ -157,7 +157,7 @@ fn build_agent(read_timeout_secs: u64) -> ureq::Agent {
 
 /// Small-payload HTTP GET (GitHub API metadata, checksum file). Buffers the whole body in
 /// RAM, so it must never be used for the update exe itself — use [`http_stream_to_file`].
-fn http_get_bytes(url: &str, read_timeout_secs: u64) -> Result<(u16, Vec<u8>), String> {
+pub(crate) fn http_get_bytes(url: &str, read_timeout_secs: u64) -> Result<(u16, Vec<u8>), String> {
     let agent = build_agent(read_timeout_secs);
     let ua = format!("g-browse/{CURRENT_VERSION}");
     match agent

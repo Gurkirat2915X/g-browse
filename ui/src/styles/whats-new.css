@@ -1,0 +1,136 @@
+/* Rendered Markdown for the What's New page. */
+.whats-new-md {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.whats-new-md > :first-child {
+  margin-top: 0;
+}
+.whats-new-md > :last-child {
+  margin-bottom: 0;
+}
+
+.whats-new-md h1,
+.whats-new-md h2,
+.whats-new-md h3,
+.whats-new-md h4 {
+  color: var(--text-strong);
+  font-weight: 700;
+  line-height: 1.3;
+  margin: 1.2em 0 0.5em;
+}
+.whats-new-md h1 {
+  font-size: 19px;
+}
+.whats-new-md h2 {
+  font-size: 16px;
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--border-soft);
+}
+.whats-new-md h3 {
+  font-size: 14px;
+}
+.whats-new-md h4 {
+  font-size: 13px;
+}
+
+.whats-new-md p {
+  margin: 0.65em 0;
+}
+
+.whats-new-md ul,
+.whats-new-md ol {
+  margin: 0.65em 0;
+  padding-left: 1.5em;
+}
+.whats-new-md ul {
+  list-style: disc;
+}
+.whats-new-md ol {
+  list-style: decimal;
+}
+.whats-new-md li {
+  margin: 0.25em 0;
+}
+.whats-new-md li > p {
+  margin: 0.2em 0;
+}
+
+.whats-new-md a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.whats-new-md a:hover {
+  opacity: 0.85;
+}
+
+.whats-new-md code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.whats-new-md pre {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 0.8em 0;
+  overflow-x: auto;
+}
+.whats-new-md pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.whats-new-md blockquote {
+  margin: 0.8em 0;
+  padding: 0.2em 0.9em;
+  border-left: 3px solid var(--border-input);
+  color: var(--text-muted);
+}
+
+.whats-new-md hr {
+  border: none;
+  border-top: 1px solid var(--border-soft);
+  margin: 1.2em 0;
+}
+
+.whats-new-md table {
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  width: 100%;
+  font-size: 12px;
+}
+.whats-new-md th,
+.whats-new-md td {
+  border: 1px solid var(--border-soft);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.whats-new-md th {
+  background: var(--bg-strip);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.whats-new-md img {
+  max-width: 100%;
+  border-radius: 8px;
+}
+
+.whats-new-md input[type="checkbox"] {
+  margin-right: 4px;
+  vertical-align: middle;
+}

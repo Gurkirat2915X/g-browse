@@ -7,6 +7,7 @@ mod media;
 mod storage;
 mod tabs;
 mod updater;
+mod whats_new;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -33,8 +34,8 @@ use tabs::TabManager;
 use updater::{CURRENT_VERSION, UpdateStatus};
 
 const BASE_TOOLBAR_HEIGHT: f64 = 82.0;
-const GSHIELD_POPUP_WIDTH: f64 = 296.0;
-const GSHIELD_POPUP_HEIGHT: f64 = 264.0;
+const GSHIELD_POPUP_WIDTH: f64 = 352.0;
+const GSHIELD_POPUP_HEIGHT: f64 = 430.0;
 const DOWNLOADS_POPUP_WIDTH: f64 = 330.0;
 const DOWNLOADS_POPUP_HEIGHT: f64 = 320.0;
 const ISLAND_POPUP_WIDTH: f64 = 324.0;
@@ -133,6 +134,7 @@ pub enum UserEvent {
     },
     UpdateCheckResult(UpdateStatus),
     UpdateInstalled,
+    WhatsNewUpdated,
     FullscreenChanged(bool),
     HideSplash,
     ClosePopups,
@@ -291,6 +293,37 @@ fn push_settings_data(
             }
         }
     }
+    push_whats_new(manager, settings_file_url);
+}
+
+/// Pushes just the G-Shield state (settings/log) to open Settings tabs.
+fn push_gshield_state(manager: &TabManager, gshield: &GShieldEngine, settings_file_url: &str) {
+    let Ok(encoded) = serde_json::to_string(&gshield.state_json()) else {
+        return;
+    };
+    let script =
+        format!("window.__gbrowseSetGShieldState && window.__gbrowseSetGShieldState({encoded});");
+    for tab in &manager.tabs {
+        if is_settings_url(&tab.url, settings_file_url)
+            && let Some(wv) = &tab.webview
+        {
+            let _ = wv.evaluate_script(&script);
+        }
+    }
+}
+
+fn push_whats_new(manager: &TabManager, settings_file_url: &str) {
+    let Ok(encoded) = serde_json::to_string(&whats_new::state_json()) else {
+        return;
+    };
+    let script = format!("window.__gbrowseSetWhatsNew && window.__gbrowseSetWhatsNew({encoded});");
+    for tab in &manager.tabs {
+        if is_settings_url(&tab.url, settings_file_url)
+            && let Some(wv) = &tab.webview
+        {
+            let _ = wv.evaluate_script(&script);
+        }
+    }
 }
 
 /// Pushes the live G-Shield state into every open tab so the injected
@@ -324,6 +357,7 @@ fn main() -> wry::Result<()> {
 
     // Silently check for updates & stage g-browse.exe.new in the background (applied on close/restart).
     updater::check_and_stage_update_async(proxy.clone(), false);
+    whats_new::refresh_async(proxy.clone(), !incognito);
 
     let window_icon =
         Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok();
@@ -346,15 +380,17 @@ fn main() -> wry::Result<()> {
     let initial_size = window.inner_size().to_logical::<f64>(window.scale_factor());
 
     // Boot splash screen overlay (covers the entire window until initial content finishes loading)
-    let mut splash: Option<WebView> = tabs::with_system_theme(WebViewBuilder::new(), incognito)
-        .with_html(include_str!("../assets/splash.html"))
-        .with_bounds(Rect {
-            position: LogicalPosition::new(0.0, 0.0).into(),
-            size: LogicalSize::new(initial_size.width.max(1.0), initial_size.height.max(1.0))
-                .into(),
-        })
-        .build_as_child(&window)
-        .ok();
+    let mut splash: Option<WebView> = tabs::debug_port_builder(
+        tabs::with_system_theme(WebViewBuilder::new(), incognito),
+        "GBROWSE_SHELL_DEBUG_PORT",
+    )
+    .with_html(include_str!("../assets/splash.html"))
+    .with_bounds(Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(initial_size.width.max(1.0), initial_size.height.max(1.0)).into(),
+    })
+    .build_as_child(&window)
+    .ok();
     if let Some(sp) = &splash {
         if incognito {
             let _ = sp.evaluate_script(
@@ -375,57 +411,69 @@ fn main() -> wry::Result<()> {
 
     // Top chrome (logo, tab strip, navigation bar, find bar, autocomplete dropdown)
     let toolbar_proxy = proxy.clone();
-    let toolbar = tabs::with_system_theme(WebViewBuilder::new(), incognito)
-        .with_html(include_str!("../ui/dist/toolbar.html"))
-        .with_bounds(toolbar_rect(initial_size.width, current_toolbar_height))
-        .with_ipc_handler(move |req| {
-            let _ = toolbar_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
-        })
-        .build_as_child(&window)?;
+    let toolbar = tabs::debug_port_builder(
+        tabs::with_system_theme(WebViewBuilder::new(), incognito),
+        "GBROWSE_SHELL_DEBUG_PORT",
+    )
+    .with_html(include_str!("../ui/dist/toolbar.html"))
+    .with_bounds(toolbar_rect(initial_size.width, current_toolbar_height))
+    .with_ipc_handler(move |req| {
+        let _ = toolbar_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+    })
+    .build_as_child(&window)?;
 
     // Floating G-Shield popup overlay (positioned over the webpage, zero black bar!)
     let gshield_popup_proxy = proxy.clone();
-    let gshield_popup = tabs::with_system_theme(WebViewBuilder::new(), incognito)
-        .with_html(include_str!("../ui/dist/gshield.html"))
-        .with_bounds(gshield_popup_rect(
-            initial_size.width,
-            current_toolbar_height,
-        ))
-        .with_ipc_handler(move |req| {
-            let _ = gshield_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
-        })
-        .build_as_child(&window)?;
+    let gshield_popup = tabs::debug_port_builder(
+        tabs::with_system_theme(WebViewBuilder::new(), incognito),
+        "GBROWSE_SHELL_DEBUG_PORT",
+    )
+    .with_html(include_str!("../ui/dist/gshield.html"))
+    .with_bounds(gshield_popup_rect(
+        initial_size.width,
+        current_toolbar_height,
+    ))
+    .with_ipc_handler(move |req| {
+        let _ = gshield_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+    })
+    .build_as_child(&window)?;
     let _ = gshield_popup.set_visible(false);
     let mut gshield_popup_open = false;
     let mut picker_active: Option<u64> = None;
 
     // Floating Downloads popup overlay (all active downloads + last 3 completed)
     let dl_popup_proxy = proxy.clone();
-    let downloads_popup = tabs::with_system_theme(WebViewBuilder::new(), incognito)
-        .with_html(include_str!("../ui/dist/downloads.html"))
-        .with_bounds(downloads_popup_rect(
-            initial_size.width,
-            current_toolbar_height,
-        ))
-        .with_ipc_handler(move |req| {
-            let _ = dl_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
-        })
-        .build_as_child(&window)?;
+    let downloads_popup = tabs::debug_port_builder(
+        tabs::with_system_theme(WebViewBuilder::new(), incognito),
+        "GBROWSE_SHELL_DEBUG_PORT",
+    )
+    .with_html(include_str!("../ui/dist/downloads.html"))
+    .with_bounds(downloads_popup_rect(
+        initial_size.width,
+        current_toolbar_height,
+    ))
+    .with_ipc_handler(move |req| {
+        let _ = dl_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+    })
+    .build_as_child(&window)?;
     let _ = downloads_popup.set_visible(false);
     let mut downloads_popup_open = false;
 
     // Floating media controls popup overlay
     let island_popup_proxy = proxy.clone();
-    let island_popup = tabs::with_system_theme(WebViewBuilder::new(), incognito)
-        .with_html(include_str!("../ui/dist/island.html"))
-        .with_bounds(island_popup_rect(
-            initial_size.width,
-            current_toolbar_height,
-        ))
-        .with_ipc_handler(move |req| {
-            let _ = island_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
-        })
-        .build_as_child(&window)?;
+    let island_popup = tabs::debug_port_builder(
+        tabs::with_system_theme(WebViewBuilder::new(), incognito),
+        "GBROWSE_SHELL_DEBUG_PORT",
+    )
+    .with_html(include_str!("../ui/dist/island.html"))
+    .with_bounds(island_popup_rect(
+        initial_size.width,
+        current_toolbar_height,
+    ))
+    .with_ipc_handler(move |req| {
+        let _ = island_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+    })
+    .build_as_child(&window)?;
     let _ = island_popup.set_visible(false);
     let mut island_popup_open = false;
 
@@ -510,6 +558,8 @@ fn main() -> wry::Result<()> {
     let mut session_dirty = false;
     let mut last_session_save = Instant::now();
     let mut last_gshield_ui = Instant::now() - Duration::from_secs(1);
+    let mut last_gshield_state_push = Instant::now() - Duration::from_secs(1);
+    let mut pending_gshield_state_push = false;
 
     // Restore tabs lazily in normal mode; start fresh in Incognito.
     let mut manager = TabManager::new();
@@ -528,7 +578,25 @@ fn main() -> wry::Result<()> {
             };
             manager.add_lazy_tab(resolved_url, saved.title);
         }
-        session.active_index
+        let mut active = session.active_index;
+        // After an update, open Settings on the What's New page once.
+        if whats_new::is_new() {
+            let idx = if let Some(existing) = manager
+                .tabs
+                .iter()
+                .position(|t| is_settings_url(&t.url, &settings_url))
+            {
+                existing
+            } else {
+                let i = manager.tabs.len();
+                manager.add_lazy_tab(settings_url.clone(), "Settings — G-browse".to_string());
+                i
+            };
+            manager.tabs[idx].url = settings_url.clone();
+            manager.tabs[idx].title = "Settings — G-browse".to_string();
+            active = idx;
+        }
+        active
     };
     let bounds = content_rect(
         initial_size.width,
@@ -1380,6 +1448,13 @@ fn main() -> wry::Result<()> {
                             let _ = proxy.send_event(UserEvent::OpenInNewTab(url.to_string()));
                         }
                     }
+                    Some("request_whats_new") => {
+                        push_whats_new(&manager, &settings_url);
+                    }
+                    Some("whats_new_seen") => {
+                        let _ = whats_new::mark_seen();
+                        push_whats_new(&manager, &settings_url);
+                    }
                     Some("request_settings_data") => {
                         push_settings_data(&manager, &storage, &gshield, &settings_url);
                         if let Some(tag) = &staged_update_tag
@@ -1745,6 +1820,10 @@ fn main() -> wry::Result<()> {
                 }
             }
 
+            Event::UserEvent(UserEvent::WhatsNewUpdated) => {
+                push_whats_new(&manager, &settings_url);
+            }
+
             Event::UserEvent(UserEvent::UpdateInstalled) => {
                 if !incognito {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
@@ -1832,6 +1911,24 @@ fn main() -> wry::Result<()> {
                         let _ = toolbar.evaluate_script(&script);
                         if gshield_popup_open {
                             let _ = gshield_popup.evaluate_script(&script);
+                        }
+                    }
+                    // Keep an open Settings page's blocked log/state fresh while
+                    // browsing (throttled so busy pages don't spam evaluate_script).
+                    let settings_open = manager.tabs.iter().any(|t| {
+                        is_settings_url(&t.url, &settings_url) && t.webview.is_some()
+                    });
+                    if settings_open {
+                        if last_gshield_state_push.elapsed() >= Duration::from_millis(500) {
+                            last_gshield_state_push = Instant::now();
+                            push_gshield_state(&manager, &gshield, &settings_url);
+                            pending_gshield_state_push = false;
+                        } else {
+                            // Coalesce bursts; wake the loop for a trailing push.
+                            pending_gshield_state_push = true;
+                            *control_flow = ControlFlow::WaitUntil(
+                                last_gshield_state_push + Duration::from_millis(500),
+                            );
                         }
                     }
                 }
@@ -1975,6 +2072,19 @@ fn main() -> wry::Result<()> {
             }
 
             _ => {}
+        }
+
+        // Trailing throttled G-Shield state push (blocked-log updates).
+        if pending_gshield_state_push
+            && last_gshield_state_push.elapsed() >= Duration::from_millis(500)
+        {
+            pending_gshield_state_push = false;
+            if manager.tabs.iter().any(|t| {
+                is_settings_url(&t.url, &settings_url) && t.webview.is_some()
+            }) {
+                last_gshield_state_push = Instant::now();
+                push_gshield_state(&manager, &gshield, &settings_url);
+            }
         }
     });
 }
