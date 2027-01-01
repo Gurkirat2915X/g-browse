@@ -178,15 +178,17 @@ pub fn pick_save_path(
     let filter: Vec<u16> = "All Files (*.*)\0*.*\0\0".encode_utf16().collect();
     let title = to_wide_null("Save As — G-browse");
 
-    let mut ofn = OPENFILENAMEW::default();
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = HWND(owner_hwnd as *mut core::ffi::c_void);
-    ofn.lpstrFilter = PCWSTR(filter.as_ptr());
-    ofn.lpstrFile = PWSTR(file_buf.as_mut_ptr());
-    ofn.nMaxFile = file_buf.len() as u32;
-    ofn.lpstrInitialDir = PCWSTR(initial_dir.as_ptr());
-    ofn.lpstrTitle = PCWSTR(title.as_ptr());
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(owner_hwnd as *mut core::ffi::c_void),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: PCWSTR(initial_dir.as_ptr()),
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
 
     let ok = unsafe { GetSaveFileNameW(&mut ofn) }.as_bool();
     if !ok {
@@ -210,7 +212,10 @@ pub fn pick_save_path(
 pub struct DownloadOps(
     std::rc::Rc<
         std::cell::RefCell<
-            HashMap<u64, webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation>,
+            HashMap<
+                u64,
+                webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+            >,
         >,
     >,
 );
@@ -283,17 +288,23 @@ pub fn attach_downloads(
         let _ = unsafe { args.SetHandled(true) };
 
         let mut path_ptr = PWSTR::null();
-        let suggested = if unsafe { args.ResultFilePath(&mut path_ptr) }.is_ok()
-            && !path_ptr.is_null()
-        {
-            let full = unsafe { path_ptr.to_string().unwrap_or_default() };
-            Path::new(&full)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "download".to_string())
-        } else {
-            "download".to_string()
-        };
+        let suggested =
+            if unsafe { args.ResultFilePath(&mut path_ptr) }.is_ok() && !path_ptr.is_null() {
+                let full = unsafe { path_ptr.to_string().unwrap_or_default() };
+                // ResultFilePath returns a CoTaskMemAlloc'd string that the
+                // caller owns — free it so every download start doesn't leak.
+                unsafe {
+                    windows::Win32::System::Com::CoTaskMemFree(Some(
+                        path_ptr.as_ptr() as *const core::ffi::c_void
+                    ));
+                }
+                Path::new(&full)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "download".to_string())
+            } else {
+                "download".to_string()
+            };
 
         let start_dir = last_dir
             .lock()

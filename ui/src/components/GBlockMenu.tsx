@@ -19,12 +19,7 @@ export function GBlockMenu(props: GBlockMenuProps) {
   const pillText = () => (props.enabled ? "ON" : "OFF");
 
   return (
-    <div
-      class="flex h-full w-full bg-bg-panel"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
-      }}
-    >
+    <div class="flex h-full w-full bg-bg-panel">
       <div class="flex h-full w-full flex-col overflow-hidden rounded-[10px] border border-border bg-bg-panel">
         <div class="flex items-center justify-between gap-2.5 border-b border-border-soft px-3.5 py-3">
           <div class="flex min-w-0 items-center gap-2.5">
@@ -43,6 +38,9 @@ export function GBlockMenu(props: GBlockMenuProps) {
 
           <button
             type="button"
+            role="switch"
+            aria-checked={props.enabled ? "true" : "false"}
+            aria-label="G-block for this site"
             class="relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none transition-colors after:absolute after:top-[3px] after:h-[18px] after:w-[18px] after:rounded-full after:bg-white after:shadow after:transition-[left] after:content-['']"
             classList={{
               "bg-shield-on after:left-[23px]": props.enabled,

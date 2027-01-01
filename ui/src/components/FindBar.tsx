@@ -21,6 +21,7 @@ export function FindBar(props: FindBarProps) {
         type="text"
         value={props.query}
         placeholder="Search in page..."
+        aria-label="Find in page"
         autocomplete="off"
         onInput={(e) => props.onInput(e.currentTarget.value)}
         onKeyDown={(e) => {
@@ -32,13 +33,31 @@ export function FindBar(props: FindBarProps) {
           }
         }}
       />
-      <button type="button" class={btnClass} title="Previous match" onClick={() => props.onFind(true)}>
+      <button
+        type="button"
+        class={btnClass}
+        title="Previous match"
+        aria-label="Previous match"
+        onClick={() => props.onFind(true)}
+      >
         <ChevronUp size={15} stroke-width={2} />
       </button>
-      <button type="button" class={btnClass} title="Next match" onClick={() => props.onFind(false)}>
+      <button
+        type="button"
+        class={btnClass}
+        title="Next match"
+        aria-label="Next match"
+        onClick={() => props.onFind(false)}
+      >
         <ChevronDown size={15} stroke-width={2} />
       </button>
-      <button type="button" class={btnClass} title="Close (Esc)" onClick={props.onClose}>
+      <button
+        type="button"
+        class={btnClass}
+        title="Close (Esc)"
+        aria-label="Close find bar"
+        onClick={props.onClose}
+      >
         <X size={15} stroke-width={2} />
       </button>
     </div>

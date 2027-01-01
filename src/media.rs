@@ -4,6 +4,8 @@
 //! this makes Windows' "Now Playing" flyout display **G-browse** instead of WebView2
 //! and routes hardware Play / Pause / Next / Previous keys to the playing tab.
 
+use std::sync::{Arc, Mutex};
+
 use tao::event_loop::EventLoopProxy;
 use tao::window::Window;
 
@@ -22,9 +24,9 @@ pub struct MediaController {
     smtc: windows::Media::SystemMediaTransportControls,
     proxy: EventLoopProxy<UserEvent>,
     last_artwork_url: Option<String>,
-    pending_artwork_url: Option<String>,
-    // Keep the active thumbnail reference alive while Windows SMTC reads from it.
-    current_thumb_ref: Option<windows::Storage::Streams::RandomAccessStreamReference>,
+    /// URL whose artwork fetch is currently in flight. Shared with the fetch
+    /// thread so a failed fetch can unlatch it and allow a later retry.
+    pending_artwork_url: Arc<Mutex<Option<String>>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -33,8 +35,7 @@ impl MediaController {
         use tao::platform::windows::WindowExtWindows;
         use windows::Foundation::TypedEventHandler;
         use windows::Media::{
-            MediaPlaybackStatus, SystemMediaTransportControls,
-            SystemMediaTransportControlsButton,
+            MediaPlaybackStatus, SystemMediaTransportControls, SystemMediaTransportControlsButton,
             SystemMediaTransportControlsButtonPressedEventArgs,
         };
         use windows::Win32::Foundation::HWND;
@@ -82,8 +83,7 @@ impl MediaController {
             smtc,
             proxy,
             last_artwork_url: None,
-            pending_artwork_url: None,
-            current_thumb_ref: None,
+            pending_artwork_url: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -97,6 +97,8 @@ impl MediaController {
         use windows::Media::{MediaPlaybackStatus, MediaPlaybackType};
         use windows_core::HSTRING;
 
+        // Deliberate trade-off: disabling SMTC while paused removes G-browse
+        // from the Windows Now Playing flyout, but hardware media keys go dead.
         let _ = self.smtc.SetIsEnabled(is_playing);
         let _ = self.smtc.SetPlaybackStatus(if is_playing {
             MediaPlaybackStatus::Playing
@@ -126,52 +128,54 @@ impl MediaController {
             }
 
             if let Some(url) = artwork_url
-                && (url.starts_with("https://") || url.starts_with("http://"))
+                && url.starts_with("https://")
             {
-                if self.last_artwork_url.as_deref() == Some(url) {
-                    if let Some(thumb_ref) = &self.current_thumb_ref {
-                        let _ = updater.SetThumbnail(thumb_ref);
+                // Fetch only if this URL is neither already applied nor in
+                // flight. SMTC's DisplayUpdater retains the thumbnail property
+                // itself, so an already-applied URL needs no re-application.
+                let should_fetch = if let Ok(mut pending) = self.pending_artwork_url.lock() {
+                    let already_known = pending.as_deref() == Some(url)
+                        || self.last_artwork_url.as_deref() == Some(url);
+                    if already_known {
+                        false
+                    } else {
+                        *pending = Some(url.to_string());
+                        true
                     }
-                } else if self.pending_artwork_url.as_deref() != Some(url) {
-                    self.pending_artwork_url = Some(url.to_string());
+                } else {
+                    false
+                };
+                if should_fetch {
                     let fetch_url = url.to_string();
                     let proxy = self.proxy.clone();
-                    std::thread::spawn(move || {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        match std::process::Command::new("curl.exe")
-                            .args([
-                                "-sL",
-                                "--max-time",
-                                "6",
-                                "-H",
-                                "Accept: image/jpeg,image/png",
-                                &fetch_url,
-                            ])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .output()
-                        {
-                            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                                let ext = if out.stdout.starts_with(&[0xFF, 0xD8]) {
-                                    "jpg"
-                                } else if out.stdout.starts_with(&[0x89, b'P', b'N', b'G']) {
-                                    "png"
-                                } else {
-                                    return;
-                                };
-                                let path = crate::storage::app_data_dir()
-                                    .join(format!("now-playing.{ext}"));
-                                if std::fs::write(&path, &out.stdout).is_err() {
-                                    return;
-                                }
-                                let _ = proxy.send_event(UserEvent::ArtworkFetched {
-                                    url: fetch_url,
-                                    path,
-                                });
+                    let pending_latch = self.pending_artwork_url.clone();
+                    std::thread::spawn(move || match fetch_artwork(&fetch_url) {
+                        Some(path) => {
+                            let _ = proxy.send_event(UserEvent::ArtworkFetched {
+                                url: fetch_url,
+                                path,
+                            });
+                        }
+                        None => {
+                            // Failed (offline / 404 / not an image / oversized):
+                            // unlatch so a later metadata update can retry.
+                            if let Ok(mut pending) = pending_latch.lock()
+                                && pending.as_deref() == Some(fetch_url.as_str())
+                            {
+                                *pending = None;
                             }
-                            Ok(_) | Err(_) => {}
                         }
                     });
+                }
+            } else {
+                // This track carries no usable artwork (absent, or a non-https
+                // URL we refuse to fetch): clear the stale thumbnail so the old
+                // track's art doesn't linger under the new title, and reset the
+                // latches so this artwork can still be fetched if it shows up later.
+                let _ = updater.SetThumbnail(None);
+                self.last_artwork_url = None;
+                if let Ok(mut pending) = self.pending_artwork_url.lock() {
+                    *pending = None;
                 }
             }
 
@@ -180,12 +184,19 @@ impl MediaController {
     }
 
     pub fn set_artwork_path(&mut self, url: String, path: std::path::PathBuf) {
-        if self.pending_artwork_url.as_deref() != Some(url.as_str())
-            && self.last_artwork_url.as_deref() != Some(url.as_str())
         {
-            return;
+            let Ok(mut pending) = self.pending_artwork_url.lock() else {
+                return;
+            };
+            if pending.as_deref() != Some(url.as_str())
+                && self.last_artwork_url.as_deref() != Some(url.as_str())
+            {
+                return;
+            }
+            if pending.as_deref() == Some(url.as_str()) {
+                *pending = None;
+            }
         }
-        self.pending_artwork_url = None;
         self.last_artwork_url = Some(url);
 
         // Open the real JPEG/PNG file asynchronously via StorageFile -> CreateFromFile.
@@ -199,8 +210,8 @@ impl MediaController {
             return;
         };
 
-        let handler = windows_future::AsyncOperationCompletedHandler::new(
-            move |async_op, status| {
+        let handler =
+            windows_future::AsyncOperationCompletedHandler::new(move |async_op, status| {
                 if status != windows_future::AsyncStatus::Completed {
                     return Ok(());
                 }
@@ -217,10 +228,74 @@ impl MediaController {
                     let _ = updater.Update();
                 }
                 Ok(())
-            },
-        );
+            });
         let _ = op.SetCompleted(&handler);
     }
+}
+
+/// Fetches `url` in-process with `ureq` (no subprocess) and returns the written
+/// artwork path. Only https URLs are fetched; a 10 s timeout and an 8 MiB size
+/// cap (checked against Content-Length up front and enforced by a running byte
+/// count while reading) bound the request. Returns `None` on any failure; the
+/// caller treats that as a no-op so a later metadata update can retry.
+#[cfg(target_os = "windows")]
+fn fetch_artwork(url: &str) -> Option<std::path::PathBuf> {
+    use std::io::Read;
+    use std::time::Duration;
+
+    const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
+
+    if !url.starts_with("https://") {
+        return None;
+    }
+
+    let response = ureq::get(url)
+        .timeout(Duration::from_secs(10))
+        .set("Accept", "image/jpeg,image/png")
+        .call()
+        .ok()?;
+
+    // Stay https-only end to end: refuse responses that redirected off https.
+    if !response.get_url().starts_with("https://") {
+        return None;
+    }
+
+    // Hard size cap: refuse up front when Content-Length is known...
+    let content_length = response
+        .header("Content-Length")
+        .and_then(|v| v.parse::<usize>().ok());
+    if content_length.is_some_and(|len| len > MAX_ARTWORK_BYTES) {
+        return None;
+    }
+
+    // ...and keep counting while reading (chunked or lying servers).
+    let mut body = Vec::with_capacity(content_length.unwrap_or(0).min(MAX_ARTWORK_BYTES));
+    let mut reader = response.into_reader();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        body.extend_from_slice(&chunk[..n]);
+        if body.len() > MAX_ARTWORK_BYTES {
+            return None;
+        }
+    }
+
+    // Sniff the magic bytes: only JPEG and PNG are accepted.
+    let ext = if body.starts_with(&[0xFF, 0xD8]) {
+        "jpg"
+    } else if body.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else {
+        return None;
+    };
+
+    let path = crate::storage::app_data_dir().join(format!("now-playing.{ext}"));
+    std::fs::write(&path, &body).ok()?;
+    Some(path)
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -1,7 +1,8 @@
-import { createSignal, onCleanup, onMount } from "solid-js";
+import { createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { GBlockMenu } from "./components/GBlockMenu";
 import { postIpc } from "./ipc";
+import { createPopupShell } from "./popupShell";
 import "./styles/theme.css";
 import "./styles/toolbar.css";
 
@@ -11,29 +12,18 @@ function GBlockPopupApp() {
   const [host, setHost] = createSignal("this site");
   const [rulesCount, setRulesCount] = createSignal(0);
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") postIpc({ type: "gblock_popup_close" });
-  };
-  const onBlur = () => postIpc({ type: "gblock_popup_close" });
+  createPopupShell({
+    closeMessage: { type: "gblock_popup_close" },
+    registerIncognito: true,
+  });
 
   onMount(() => {
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("blur", onBlur);
-    window.__gbrowseSetIncognito = (on) => {
-      if (on) document.documentElement.dataset.incognito = "true";
-      else delete document.documentElement.dataset.incognito;
-    };
     window.__gblockUpdate = (on, blocked, h, rules) => {
       setEnabled(Boolean(on));
       setCount(blocked || 0);
       if (h) setHost(h);
       if (typeof rules === "number" && rules > 0) setRulesCount(rules);
     };
-  });
-
-  onCleanup(() => {
-    window.removeEventListener("keydown", onKeyDown);
-    window.removeEventListener("blur", onBlur);
   });
 
   return (

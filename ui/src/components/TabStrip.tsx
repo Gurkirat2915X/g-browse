@@ -1,10 +1,10 @@
 import { For, Show, createSignal } from "solid-js";
 import { Globe, Minus, Plus, Settings, Square, VenetianMask, Volume2, VolumeX, X } from "lucide-solid";
-import type { TabItem } from "../ipc";
+import type { TabRecord } from "../ipc";
 import { Logo } from "./Logo";
 
 interface TabStripProps {
-  tabs: TabItem[];
+  tabs: TabRecord[];
   activeId: number;
   incognito?: boolean;
   onSelect: (id: number) => void;
@@ -22,6 +22,8 @@ export function TabStrip(props: TabStripProps) {
   const [draggedId, setDraggedId] = createSignal<number | null>(null);
   const [dragOverId, setDragOverId] = createSignal<number | null>(null);
   const [brokenFavicons, setBrokenFavicons] = createSignal<Record<string, boolean>>({});
+
+  let tablistEl: HTMLDivElement | undefined;
 
   const isSettingsTab = (url: string) => {
     const lower = url.replace(/%20/g, " ").replace(/\\/g, "/").toLowerCase();
@@ -41,6 +43,73 @@ export function TabStrip(props: TabStripProps) {
     props.onMaximize();
   };
 
+  const tabRows = () =>
+    tablistEl ? Array.from(tablistEl.querySelectorAll<HTMLElement>('[data-tab="true"]')) : [];
+
+  const rowIdOf = (el: HTMLElement) => {
+    const id = Number(el.dataset.tabId);
+    return Number.isNaN(id) ? null : id;
+  };
+
+  // Roving-tabindex keyboard support for the tab list: arrows move focus and
+  // select, Home/End focus the first/last tab, Enter/Space select the focused
+  // tab and Delete closes it. When focus sits on a button inside a row (mute,
+  // close) Enter/Space/Delete keep their native button behavior instead.
+  const handleTablistKeyDown = (e: KeyboardEvent) => {
+    const rows = tabRows();
+    if (!rows.length) return;
+    const target = e.target as HTMLElement | null;
+    const row = target?.closest<HTMLElement>('[data-tab="true"]');
+    const onRowButton = row !== null && target?.closest("button") !== null;
+    const currentIndex = row ? rows.indexOf(row) : -1;
+
+    const focusAndSelect = (el: HTMLElement | undefined) => {
+      if (!el) return;
+      el.focus();
+      const id = rowIdOf(el);
+      if (id !== null) props.onSelect(id);
+    };
+
+    switch (e.key) {
+      case "ArrowRight": {
+        e.preventDefault();
+        const next = currentIndex < 0 ? 0 : Math.min(currentIndex + 1, rows.length - 1);
+        focusAndSelect(rows[next]);
+        break;
+      }
+      case "ArrowLeft": {
+        e.preventDefault();
+        if (currentIndex > 0) focusAndSelect(rows[currentIndex - 1]);
+        break;
+      }
+      case "Home": {
+        e.preventDefault();
+        rows[0]?.focus();
+        break;
+      }
+      case "End": {
+        e.preventDefault();
+        rows[rows.length - 1]?.focus();
+        break;
+      }
+      case "Enter":
+      case " ": {
+        if (!row || onRowButton) return;
+        e.preventDefault();
+        const id = rowIdOf(row);
+        if (id !== null) props.onSelect(id);
+        break;
+      }
+      case "Delete": {
+        if (!row || onRowButton) return;
+        e.preventDefault();
+        const id = rowIdOf(row);
+        if (id !== null) props.onClose(id);
+        break;
+      }
+    }
+  };
+
   return (
     <div
       class="flex h-[38px] items-center gap-1.5 border-b border-border-soft bg-bg-strip pl-2"
@@ -58,13 +127,24 @@ export function TabStrip(props: TabStripProps) {
         </Show>
       </div>
 
-      <div class="no-scrollbar flex h-full flex-1 items-end gap-1 overflow-x-auto overflow-y-hidden pt-1.5">
+      <div
+        ref={tablistEl}
+        role="tablist"
+        aria-label="Browser tabs"
+        aria-orientation="horizontal"
+        class="no-scrollbar flex h-full flex-1 items-end gap-1 overflow-x-auto overflow-y-hidden pt-1.5"
+        onKeyDown={handleTablistKeyDown}
+      >
         <For each={props.tabs}>
           {(tab) => {
             const isActive = () => tab.id === props.activeId;
             return (
               <div
                 data-tab="true"
+                data-tab-id={tab.id}
+                role="tab"
+                aria-selected={isActive() ? "true" : "false"}
+                tabIndex={isActive() ? 0 : -1}
                 draggable={true}
                 class="flex h-[30px] min-w-[110px] max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg border border-b-0 pr-2 pl-2.5 text-xs transition-colors"
                 classList={{
@@ -108,24 +188,25 @@ export function TabStrip(props: TabStripProps) {
                 }}
               >
                 <Show
-                  when={!tab.is_loading}
+                  when={!tab.is_loading()}
                   fallback={<span class="anim-tab-dot h-[7px] w-[7px] shrink-0 rounded-full bg-sky-400" />}
                 >
                   <Show
-                    when={!isSettingsTab(tab.url)}
+                    when={!isSettingsTab(tab.url())}
                     fallback={<Settings size={13} stroke-width={2} class="shrink-0 text-text-muted" />}
                   >
                     <Show
-                      when={tab.favicon && !brokenFavicons()[tab.favicon]}
+                      when={tab.favicon() && !brokenFavicons()[tab.favicon()!]}
                       fallback={<Globe size={13} stroke-width={1.9} class="shrink-0 text-text-dim" />}
                     >
                       <img
                         class="h-3.5 w-3.5 shrink-0 rounded-[3px] object-contain"
-                        src={tab.favicon!}
+                        src={tab.favicon()!}
                         alt=""
                         onError={() => {
-                          if (tab.favicon) {
-                            setBrokenFavicons((prev) => ({ ...prev, [tab.favicon!]: true }));
+                          const failed = tab.favicon();
+                          if (failed) {
+                            setBrokenFavicons((prev) => ({ ...prev, [failed]: true }));
                           }
                         }}
                       />
@@ -134,26 +215,27 @@ export function TabStrip(props: TabStripProps) {
                 </Show>
                 <span
                   class="flex-1 truncate"
-                  classList={{ "opacity-65": tab.lazy }}
-                  title={tab.url}
+                  classList={{ "opacity-65": tab.lazy() }}
+                  title={tab.url()}
                 >
-                  {tab.title || "New Tab"}
+                  {tab.title() || "New Tab"}
                 </span>
-                <Show when={tab.is_playing_audio || tab.is_muted}>
+                <Show when={tab.is_playing_audio() || tab.is_muted()}>
                   <button
                     type="button"
                     class="inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded bg-transparent transition-colors hover:bg-bg-hover"
                     classList={{
-                      "text-text-dim": tab.is_muted,
-                      "text-dl-fg": !tab.is_muted,
+                      "text-text-dim": tab.is_muted(),
+                      "text-dl-fg": !tab.is_muted(),
                     }}
-                    title={tab.is_muted ? "Unmute tab" : "Mute tab"}
+                    title={tab.is_muted() ? "Unmute tab" : "Mute tab"}
+                    aria-label={tab.is_muted() ? "Unmute tab" : "Mute tab"}
                     onClick={(e) => {
                       e.stopPropagation();
                       props.onToggleMute(tab.id);
                     }}
                   >
-                    {tab.is_muted ? (
+                    {tab.is_muted() ? (
                       <VolumeX size={13} stroke-width={2} />
                     ) : (
                       <Volume2 size={13} stroke-width={2} />
@@ -162,8 +244,10 @@ export function TabStrip(props: TabStripProps) {
                 </Show>
                 <button
                   type="button"
+                  tabIndex={-1}
                   class="inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded bg-transparent text-text-dim transition-colors hover:bg-bg-hover hover:text-text-strong"
                   title="Close tab"
+                  aria-label={`Close ${tab.title() || "New Tab"}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onClose(tab.id);
@@ -178,8 +262,10 @@ export function TabStrip(props: TabStripProps) {
 
         <button
           type="button"
+          tabIndex={0}
           class="mb-0.5 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
           title="New Tab (Ctrl+T)"
+          aria-label="New tab"
           onClick={props.onNewTab}
         >
           <Plus size={16} stroke-width={2} />
@@ -191,6 +277,7 @@ export function TabStrip(props: TabStripProps) {
           type="button"
           class="inline-flex h-full w-11 cursor-pointer items-center justify-center bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
           title="Minimize"
+          aria-label="Minimize"
           onClick={props.onMinimize}
         >
           <Minus size={13} stroke-width={1.75} />
@@ -199,6 +286,7 @@ export function TabStrip(props: TabStripProps) {
           type="button"
           class="inline-flex h-full w-11 cursor-pointer items-center justify-center bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
           title="Maximize / Restore"
+          aria-label="Maximize / Restore"
           onClick={props.onMaximize}
         >
           <Square size={10} stroke-width={1.75} />
@@ -207,6 +295,7 @@ export function TabStrip(props: TabStripProps) {
           type="button"
           class="inline-flex h-full w-11 cursor-pointer items-center justify-center bg-transparent text-text-icon transition-colors hover:bg-[#e81123] hover:text-white"
           title="Close"
+          aria-label="Close"
           onClick={props.onCloseWindow}
         >
           <X size={13} stroke-width={1.75} />

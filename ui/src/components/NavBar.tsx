@@ -15,6 +15,7 @@ import {
 } from "lucide-solid";
 import { DynamicIslandPill } from "./DynamicIslandPill";
 import { GBlockIcon } from "./GBlockIcon";
+import { SUGGESTIONS_LISTBOX_ID, suggestionOptionId } from "./Suggestions";
 import type { NowPlayingData } from "../ipc";
 
 interface NavBarProps {
@@ -28,8 +29,8 @@ interface NavBarProps {
   nowPlaying: NowPlayingData;
   bands: number[];
   activeDownloads: number;
-  downloadText: string | null;
-  downloadDone: boolean;
+  /** Index of the highlighted suggestion row, -1 when none. */
+  activeSuggestion: number;
   setInputRef: (el: HTMLInputElement) => void;
   onUrlInput: (value: string) => void;
   onUrlSubmit: () => void;
@@ -47,7 +48,6 @@ interface NavBarProps {
   onToggleFind: () => void;
   onOpenIncognito: () => void;
   onOpenSettings: () => void;
-  onDismissDownload: () => void;
 }
 
 const iconBtnClass =
@@ -55,6 +55,16 @@ const iconBtnClass =
 
 export function NavBar(props: NavBarProps) {
   const isSecure = () => props.url.startsWith("https://");
+  // The url signal is "" on the home page; there is nothing to bookmark there.
+  const isHome = () => props.url === "";
+  const isInternal = () => {
+    const lower = props.url.toLowerCase();
+    return lower === "" || lower === "g-browse://settings" || lower.startsWith("file://");
+  };
+  const securityTitle = () => {
+    if (isInternal()) return "G-browse internal page";
+    return isSecure() ? "Secure connection (HTTPS)" : "Not HTTPS";
+  };
 
   return (
     <div class="relative flex h-[44px] items-center gap-1.5 border-b border-border bg-bg-nav px-2.5">
@@ -63,6 +73,7 @@ export function NavBar(props: NavBarProps) {
         class={iconBtnClass}
         disabled={!props.canGoBack}
         title="Back (Alt+Left)"
+        aria-label="Back"
         onClick={props.onBack}
       >
         <ArrowLeft size={16} stroke-width={2} />
@@ -72,6 +83,7 @@ export function NavBar(props: NavBarProps) {
         class={iconBtnClass}
         disabled={!props.canGoForward}
         title="Forward (Alt+Right)"
+        aria-label="Forward"
         onClick={props.onForward}
       >
         <ArrowRight size={16} stroke-width={2} />
@@ -80,11 +92,18 @@ export function NavBar(props: NavBarProps) {
         type="button"
         class={iconBtnClass}
         title={props.isLoading ? "Stop" : "Reload (Ctrl+R)"}
+        aria-label={props.isLoading ? "Stop" : "Reload"}
         onClick={props.onReloadOrStop}
       >
         {props.isLoading ? <X size={16} stroke-width={2} /> : <RotateCw size={15} stroke-width={2} />}
       </button>
-      <button type="button" class={iconBtnClass} title="Home" onClick={props.onHome}>
+      <button
+        type="button"
+        class={iconBtnClass}
+        title="Home"
+        aria-label="Home"
+        onClick={props.onHome}
+      >
         <Home size={15} stroke-width={2} />
       </button>
 
@@ -102,7 +121,7 @@ export function NavBar(props: NavBarProps) {
               "text-shield-on": isSecure(),
               "text-text-dim": !isSecure(),
             }}
-            title={isSecure() ? "Secure connection (HTTPS)" : "Not HTTPS"}
+            title={securityTitle()}
           >
             {isSecure() ? <Lock size={12} stroke-width={2.2} /> : <Globe size={12} stroke-width={2} />}
           </span>
@@ -113,6 +132,12 @@ export function NavBar(props: NavBarProps) {
           type="text"
           value={props.url}
           placeholder="Search Google or enter website URL"
+          aria-label="Search Google or enter website URL"
+          aria-controls={SUGGESTIONS_LISTBOX_ID}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            props.activeSuggestion >= 0 ? suggestionOptionId(props.activeSuggestion) : undefined
+          }
           spellcheck={false}
           autocomplete="off"
           onInput={(e) => props.onUrlInput(e.currentTarget.value)}
@@ -122,12 +147,15 @@ export function NavBar(props: NavBarProps) {
         />
         <button
           type="button"
-          class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent transition-colors hover:bg-bg-hover"
+          class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent transition-colors hover:enabled:bg-bg-hover disabled:cursor-default disabled:opacity-35"
           classList={{
             "text-yellow-500": props.isBookmarked,
             "text-text-icon": !props.isBookmarked,
+            "text-text-dim": isHome(),
           }}
           title="Bookmark page (Ctrl+D)"
+          aria-label="Bookmark page"
+          disabled={isHome()}
           onClick={props.onToggleBookmark}
         >
           <Star size={14} stroke-width={2} fill={props.isBookmarked ? "currentColor" : "none"} />
@@ -166,6 +194,7 @@ export function NavBar(props: NavBarProps) {
         data-popup-toggle="true"
         class={`relative ${iconBtnClass}`}
         title="Downloads"
+        aria-label="Downloads"
         onClick={props.onToggleDownloadsPanel}
       >
         <Download size={15} stroke-width={2} />
@@ -176,7 +205,13 @@ export function NavBar(props: NavBarProps) {
         </Show>
       </button>
 
-      <button type="button" class={iconBtnClass} title="Find in page (Ctrl+F)" onClick={props.onToggleFind}>
+      <button
+        type="button"
+        class={iconBtnClass}
+        title="Find in page (Ctrl+F)"
+        aria-label="Find in page"
+        onClick={props.onToggleFind}
+      >
         <Search size={15} stroke-width={2} />
       </button>
 
@@ -184,28 +219,21 @@ export function NavBar(props: NavBarProps) {
         type="button"
         class={iconBtnClass}
         title="New Incognito window (Ctrl+Shift+N)"
+        aria-label="New incognito window"
         onClick={props.onOpenIncognito}
       >
         <VenetianMask size={15} stroke-width={2} />
       </button>
 
-      <button type="button" class={iconBtnClass} title="Settings, History & Bookmarks" onClick={props.onOpenSettings}>
+      <button
+        type="button"
+        class={iconBtnClass}
+        title="Settings, History & Bookmarks"
+        aria-label="Settings, History & Bookmarks"
+        onClick={props.onOpenSettings}
+      >
         <Settings size={15} stroke-width={2} />
       </button>
-
-      <Show when={props.downloadText}>
-        <span
-          class="inline-flex max-w-[180px] shrink-0 cursor-pointer items-center truncate rounded-full px-2.5 py-1 text-[11px]"
-          classList={{
-            "bg-dl-done-bg text-dl-done-fg": props.downloadDone,
-            "bg-dl-bg text-dl-fg": !props.downloadDone,
-          }}
-          title="Click to dismiss"
-          onClick={props.onDismissDownload}
-        >
-          {props.downloadText}
-        </span>
-      </Show>
 
       <div
         class="absolute bottom-0 left-0 h-0.5 bg-gradient-to-r from-sky-400 to-indigo-500 transition-opacity"

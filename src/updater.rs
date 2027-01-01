@@ -1,23 +1,35 @@
-//! Pure-Rust GitHub Releases updater powered by `ureq`.
+//! Pure-Rust GitHub Releases updater powered by `ureq` + `sha2` (all verification happens
+//! in-process; no `curl.exe`/`certutil` subprocesses).
 //!
-//! - Checks GitHub Releases silently on startup and from Settings (no `curl.exe` subprocesses).
-//! - Downloads `g-browse.exe` + `g-browse.exe.sha256` to `g-browse.exe.new` in the background.
-//! - Verifies SHA-256 checksum via Windows `certutil`.
-//! - Applies the staged update automatically on close (or immediately when clicking "Restart to update").
+//! - Checks GitHub Releases silently on startup and from Settings.
+//! - Streams `g-browse.exe` into a `g-browse.exe.new.part` staging file under a hard
+//!   200 MB size cap, then verifies its SHA-256 against the published
+//!   `g-browse.exe.sha256` asset. Verification is fail-closed: a missing checksum
+//!   asset, a failed/malformed checksum fetch, a hashing error, or a size-cap
+//!   violation all abort staging and discard the partial download.
+//! - Only a positively verified binary is promoted to `g-browse.exe.new`, alongside a
+//!   `g-browse.exe.sha256` sidecar recording the verified expected hash.
+//! - Applies the staged update automatically on close (or immediately when clicking
+//!   "Restart to update"), re-verifying the staged binary against the sidecar before
+//!   the swap.
 
 use std::cmp::Ordering;
 use std::fs;
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tao::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
 
 pub const RELEASE_REPO: &str = "Gurkirat2915X/g-browse";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Hard cap for the downloaded update binary: 200 MB.
+const MAX_EXE_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -114,12 +126,24 @@ pub enum UpdateStatus {
     Error(String),
 }
 
-/// Removes any leftover `g-browse.exe.old` created by a previous self-update.
+/// Removes any leftover `g-browse.exe.old` from a previous self-update, any interrupted
+/// `g-browse.exe.new.part` partial download, and a stale `g-browse.exe.sha256` sidecar —
+/// but only when no `g-browse.exe.new` is staged (the sidecar pairs with the staged binary
+/// and must survive so `apply_staged_update` can re-verify it).
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = exe.with_extension("exe.old");
         if old.exists() {
             let _ = fs::remove_file(old);
+        }
+        let part = exe.with_extension("exe.new.part");
+        if part.exists() {
+            let _ = fs::remove_file(part);
+        }
+        let sidecar = exe.with_extension("exe.sha256");
+        let staged = exe.with_extension("exe.new");
+        if sidecar.exists() && !staged.exists() {
+            let _ = fs::remove_file(sidecar);
         }
     }
 }
@@ -131,6 +155,8 @@ fn build_agent(read_timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
+/// Small-payload HTTP GET (GitHub API metadata, checksum file). Buffers the whole body in
+/// RAM, so it must never be used for the update exe itself — use [`http_stream_to_file`].
 fn http_get_bytes(url: &str, read_timeout_secs: u64) -> Result<(u16, Vec<u8>), String> {
     let agent = build_agent(read_timeout_secs);
     let ua = format!("g-browse/{CURRENT_VERSION}");
@@ -151,6 +177,66 @@ fn http_get_bytes(url: &str, read_timeout_secs: u64) -> Result<(u16, Vec<u8>), S
         Err(ureq::Error::Status(code, _)) => Ok((code, Vec::new())),
         Err(ureq::Error::Transport(t)) => Err(format!("network error: {t}")),
     }
+}
+
+/// Streams a (potentially large) HTTP body directly to `dest` under a hard size cap.
+/// The cap is enforced twice: via the `Content-Length` header when present, and via a
+/// running byte count while streaming (authoritative even with chunked encoding or a
+/// lying/absent header). The caller is responsible for removing `dest` on failure.
+fn http_stream_to_file(url: &str, dest: &Path, read_timeout_secs: u64) -> Result<(), String> {
+    let agent = build_agent(read_timeout_secs);
+    let ua = format!("g-browse/{CURRENT_VERSION}");
+    let resp = match agent
+        .get(url)
+        .set("Accept", "application/vnd.github+json")
+        .set("User-Agent", &ua)
+        .call()
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("download failed (HTTP {code})"));
+        }
+        Err(ureq::Error::Transport(t)) => return Err(format!("network error: {t}")),
+    };
+
+    if let Some(len) = resp.header("Content-Length") {
+        match len.trim().parse::<u64>() {
+            Ok(len) if len > MAX_EXE_BYTES => {
+                return Err(format!(
+                    "download too large: Content-Length {len} exceeds the {MAX_EXE_BYTES}-byte cap"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("invalid Content-Length header: {e}")),
+        }
+    }
+
+    let file = fs::File::create(dest).map_err(|e| format!("create staged file failed: {e}"))?;
+    let mut writer = BufWriter::new(file);
+    let mut reader = resp.into_reader();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("download stream failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_EXE_BYTES {
+            return Err(format!(
+                "download too large: streamed {total} bytes exceeds the {MAX_EXE_BYTES}-byte cap"
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("write staged file failed: {e}"))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("flush staged file failed: {e}"))?;
+    Ok(())
 }
 
 fn parse_release_json(raw: &[u8]) -> Result<Option<ReleaseInfo>, String> {
@@ -220,65 +306,103 @@ fn parse_release_json(raw: &[u8]) -> Result<Option<ReleaseInfo>, String> {
     }))
 }
 
-fn sha256_of_file(path: &Path) -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("certutil")
-            .stdin(std::process::Stdio::null())
-            .args(["-hashfile", &path.to_string_lossy(), "SHA256"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let clean = line.trim().replace(' ', "").to_lowercase();
-            if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Some(clean);
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
+/// Parses a `sha256sum`-style checksum line (`"<64 hex digits>  <file name>"`): takes the
+/// first whitespace-separated token, requires exactly 64 ASCII hex characters, and returns
+/// it lowercased. Anything else (empty, short, long, or non-hex) is malformed → `None`.
+fn parse_checksum(raw: &str) -> Option<String> {
+    let token = raw.split_whitespace().next()?;
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
         None
     }
 }
 
+/// Hashes `path` with SHA-256 in-process, streaming the file through a fixed 64 KiB
+/// `BufReader` buffer so the file is never fully loaded into RAM. Returns the lowercase
+/// hex digest, or `Err` on any IO failure (the caller must treat that as fatal).
+fn sha256_of_file(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("hashing read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Downloads the exe from `exe_url` into the staging file `part_path` and positively
+/// verifies it against the checksum published at `sha_url`. On ANY failure the partial
+/// download is deleted (fail-closed) and `Err` is returned; on success the verified
+/// expected hash is returned so the caller can persist it as the sidecar used for the
+/// apply-time re-verification.
+fn download_and_verify(exe_url: &str, sha_url: &str, part_path: &Path) -> Result<String, String> {
+    let outcome = stage_and_verify(exe_url, sha_url, part_path);
+    if outcome.is_err() {
+        let _ = fs::remove_file(part_path);
+    }
+    outcome
+}
+
+fn stage_and_verify(exe_url: &str, sha_url: &str, part_path: &Path) -> Result<String, String> {
+    // Stream the exe to disk under the hard size cap (never buffered in RAM).
+    http_stream_to_file(exe_url, part_path, 120)?;
+
+    // Fetch the published checksum; non-2xx or network failure blocks the update.
+    let (code, bytes) = http_get_bytes(sha_url, 15)?;
+    if !(200..300).contains(&code) {
+        return Err(format!("checksum download failed (HTTP {code})"));
+    }
+
+    // Strictly parse & validate the checksum line.
+    let Some(expected) = parse_checksum(&String::from_utf8_lossy(&bytes)) else {
+        return Err("malformed SHA-256 checksum".to_string());
+    };
+
+    // Hash the staged file in-process and require a positive match.
+    let actual = sha256_of_file(part_path)?;
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 mismatch (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(expected)
+}
+
+/// Stages a verified update: downloads to `g-browse.exe.new.part`, verifies its SHA-256
+/// fail-closed (see [`download_and_verify`]), then promotes it to `g-browse.exe.new` and
+/// records the verified hash in a `g-browse.exe.sha256` sidecar for the apply-time
+/// re-verification. Release notes are only written after successful staging.
 fn stage_download(info: &ReleaseInfo) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let part_path = exe.with_extension("exe.new.part");
     let new_path = exe.with_extension("exe.new");
+    let sidecar_path = exe.with_extension("exe.sha256");
 
-    let (code, bytes) = http_get_bytes(&info.asset_url, 120)?;
-    if !(200..300).contains(&code) {
-        return Err(format!("download failed (HTTP {code})"));
+    // Fail-closed: a release without a published checksum asset cannot be verified,
+    // so it must not be staged at all.
+    let Some(sha_url) = &info.sha256_url else {
+        return Err("release is missing g-browse.exe.sha256 asset".to_string());
+    };
+
+    let expected = download_and_verify(&info.asset_url, sha_url, &part_path)?;
+
+    // Positively verified: promote the staging file and persist the expected hash.
+    if let Err(e) = fs::rename(&part_path, &new_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("failed to promote staged binary: {e}"));
     }
-    fs::write(&new_path, &bytes).map_err(|e| format!("write failed: {e}"))?;
-
-    if let Some(sha_url) = &info.sha256_url
-        && let Ok((sha_code, sha_bytes)) = http_get_bytes(sha_url, 15)
-        && (200..300).contains(&sha_code)
-    {
-        let expected = String::from_utf8_lossy(&sha_bytes)
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        if expected.len() == 64 {
-            match sha256_of_file(&new_path) {
-                Some(actual) if actual == expected => {}
-                Some(actual) => {
-                    let _ = fs::remove_file(&new_path);
-                    return Err(format!(
-                        "SHA-256 mismatch (expected {expected}, got {actual})"
-                    ));
-                }
-                None => {}
-            }
-        }
+    if let Err(e) = fs::write(&sidecar_path, format!("{expected}\n")) {
+        let _ = fs::remove_file(&new_path);
+        let _ = fs::remove_file(&sidecar_path);
+        return Err(format!("failed to write checksum sidecar: {e}"));
     }
 
     let notes_path = crate::storage::app_data_dir().join("last_release_notes.json");
@@ -326,13 +450,38 @@ pub fn check_and_stage_update_async(proxy: EventLoopProxy<UserEvent>, report_err
 }
 
 /// Swaps a verified `g-browse.exe.new` into place. Optionally relaunches immediately.
+///
+/// Fail-closed: before swapping, the staged binary is re-verified against the expected
+/// hash recorded in the `g-browse.exe.sha256` sidecar at staging time. If the sidecar is
+/// missing or unreadable, or the fresh in-process hash does not positively match, the
+/// staged binary and the sidecar are deleted and `false` is returned — an unverifiable
+/// binary is never installed.
 pub fn apply_staged_update(relaunch: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let new_path = exe.with_extension("exe.new");
     let old_path = exe.with_extension("exe.old");
+    let sidecar_path = exe.with_extension("exe.sha256");
     if !new_path.is_file() {
+        return false;
+    }
+
+    // Re-verify before the swap. Any failure (sidecar missing/unreadable/malformed,
+    // hashing error, or mismatch) discards the staged files and refuses to install.
+    let expected = fs::read_to_string(&sidecar_path)
+        .ok()
+        .and_then(|raw| parse_checksum(&raw));
+    let verified = match expected {
+        Some(expected) => match sha256_of_file(&new_path) {
+            Ok(actual) => actual == expected,
+            Err(_) => false,
+        },
+        None => false,
+    };
+    if !verified {
+        let _ = fs::remove_file(&new_path);
+        let _ = fs::remove_file(&sidecar_path);
         return false;
     }
 
@@ -346,8 +495,195 @@ pub fn apply_staged_update(relaunch: bool) -> bool {
         let _ = fs::rename(&old_path, &exe);
         return false;
     }
+    let _ = fs::remove_file(&sidecar_path);
     if relaunch {
         let _ = std::process::Command::new(&exe).spawn();
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HELLO_SHA: &str = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+
+    // ---- SemVer parsing & ordering ----
+
+    #[test]
+    fn semver_parse_strips_v_prefix_and_build_metadata() {
+        assert_eq!(SemVer::parse("v1.2.3"), SemVer::parse("1.2.3"));
+        assert_eq!(SemVer::parse("V1.2.3"), SemVer::parse("1.2.3"));
+        assert_eq!(SemVer::parse("1.2.3+build.42"), SemVer::parse("1.2.3"));
+        assert_eq!(
+            SemVer::parse("1.2.3-rc.1+build.7"),
+            SemVer::parse("1.2.3-rc.1")
+        );
+        assert_eq!(SemVer::parse("  1.2.3  "), SemVer::parse("1.2.3"));
+    }
+
+    #[test]
+    fn semver_ordering_newer_beats_older() {
+        assert!(SemVer::parse("v0.2.0").unwrap() > SemVer::parse("0.1.1").unwrap());
+    }
+
+    #[test]
+    fn semver_prerelease_sorts_before_release() {
+        let rc = SemVer::parse("0.2.0-rc.1").unwrap();
+        let release = SemVer::parse("0.2.0").unwrap();
+        assert!(rc < release);
+        assert!(SemVer::parse("0.2.0-rc.1").unwrap() < SemVer::parse("0.2.0-rc.2").unwrap());
+    }
+
+    #[test]
+    fn semver_invalid_inputs() {
+        assert!(SemVer::parse("").is_none());
+        assert!(SemVer::parse("1.2").is_none());
+        assert!(SemVer::parse("1.2.3.4").is_none());
+        assert!(SemVer::parse("x.y.z").is_none());
+    }
+
+    // ---- parse_release_json ----
+
+    // Builds a synthetic GitHub release payload. Positive cases use a tag guaranteed to be
+    // newer than CURRENT_VERSION.
+    fn release_json(
+        tag: &str,
+        draft: bool,
+        prerelease: bool,
+        with_exe: bool,
+        with_sha: bool,
+    ) -> String {
+        let mut assets: Vec<&str> = Vec::new();
+        if with_exe {
+            assets.push(
+                r#"{"name":"g-browse.exe","browser_download_url":"https://example.com/dl/g-browse.exe"}"#,
+            );
+        }
+        if with_sha {
+            assets.push(
+                r#"{"name":"g-browse.exe.sha256","browser_download_url":"https://example.com/dl/g-browse.exe.sha256"}"#,
+            );
+        }
+        let assets = assets.join(",");
+        format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://example.com/releases","body":"release notes","draft":{draft},"prerelease":{prerelease},"assets":[{assets}]}}"#
+        )
+    }
+
+    #[test]
+    fn parse_release_json_newer_release_with_both_assets() {
+        let raw = release_json("v9.9.9", false, false, true, true);
+        let info = parse_release_json(raw.as_bytes()).unwrap().unwrap();
+        assert_eq!(info.tag_name, "v9.9.9");
+        assert_eq!(info.asset_url, "https://example.com/dl/g-browse.exe");
+        assert_eq!(
+            info.sha256_url.as_deref(),
+            Some("https://example.com/dl/g-browse.exe.sha256")
+        );
+    }
+
+    #[test]
+    fn parse_release_json_without_checksum_asset_still_parses() {
+        // Parsing succeeds, but stage_download refuses to stage without a verifiable
+        // checksum asset ("release is missing g-browse.exe.sha256 asset").
+        let raw = release_json("v9.9.9", false, false, true, false);
+        let info = parse_release_json(raw.as_bytes()).unwrap().unwrap();
+        assert_eq!(info.sha256_url, None);
+    }
+
+    #[test]
+    fn parse_release_json_draft_is_ignored() {
+        let raw = release_json("v9.9.9", true, false, true, true);
+        assert!(parse_release_json(raw.as_bytes()).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_release_json_prerelease_is_ignored() {
+        let raw = release_json("v9.9.9", false, true, true, true);
+        assert!(parse_release_json(raw.as_bytes()).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_release_json_equal_or_older_version_is_ignored() {
+        let equal = format!("v{CURRENT_VERSION}");
+        assert!(
+            parse_release_json(release_json(&equal, false, false, true, true).as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_release_json(release_json("v0.0.1", false, false, true, true).as_bytes())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_release_json_missing_exe_asset_is_ignored() {
+        let raw = release_json("v9.9.9", false, false, false, true);
+        assert!(parse_release_json(raw.as_bytes()).unwrap().is_none());
+    }
+
+    // ---- parse_checksum ----
+
+    #[test]
+    fn parse_checksum_accepts_sha256sum_line() {
+        let raw = format!("{HELLO_SHA}  g-browse.exe");
+        assert_eq!(parse_checksum(&raw), Some(HELLO_SHA.to_string()));
+    }
+
+    #[test]
+    fn parse_checksum_lowercases_uppercase_hex() {
+        let raw = format!("{} g-browse.exe", HELLO_SHA.to_uppercase());
+        assert_eq!(parse_checksum(&raw), Some(HELLO_SHA.to_string()));
+    }
+
+    #[test]
+    fn parse_checksum_rejects_malformed() {
+        assert_eq!(parse_checksum(""), None);
+        assert_eq!(parse_checksum("   "), None);
+        assert_eq!(parse_checksum("deadbeef"), None); // too short
+        assert_eq!(parse_checksum(&format!("{HELLO_SHA}0")), None); // 65 chars
+        assert_eq!(parse_checksum(&"z".repeat(64)), None); // 64 chars, not hex
+        let mut non_hex = HELLO_SHA.to_string();
+        non_hex.pop();
+        non_hex.push('g');
+        assert_eq!(parse_checksum(&non_hex), None);
+    }
+
+    // ---- sha256_of_file (in-process) ----
+
+    #[test]
+    fn sha256_of_file_hashes_hello_newline() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("g-browse-updater-test-{}.tmp", std::process::id()));
+        fs::write(&path, b"hello\n").unwrap();
+        assert_eq!(sha256_of_file(&path).unwrap(), HELLO_SHA);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sha256_of_file_streams_multi_buffer_files() {
+        // 1,000,000 'a's — spans many 64 KiB hashing buffers. Known SHA-256 test vector.
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "g-browse-updater-test-big-{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&path, vec![b'a'; 1_000_000]).unwrap();
+        assert_eq!(
+            sha256_of_file(&path).unwrap(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sha256_of_file_missing_file_is_err() {
+        let mut path = std::env::temp_dir();
+        path.push("g-browse-updater-test-nonexistent-7f3a1c.tmp");
+        let _ = fs::remove_file(&path);
+        assert!(sha256_of_file(&path).is_err());
+    }
 }

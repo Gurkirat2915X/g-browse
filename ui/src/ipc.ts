@@ -1,3 +1,5 @@
+import type { Accessor } from "solid-js";
+
 export interface TabItem {
   id: number;
   title: string;
@@ -12,6 +14,24 @@ export interface TabItem {
 export interface TabsPayload {
   active_id: number;
   tabs: TabItem[];
+}
+
+/**
+ * UI-side, stable-identity form of TabItem. Rust re-serializes the whole tab
+ * list on every push, so the toolbar reconciles TabItems into records keyed by
+ * id whose object identity survives syncs; each mutable field is exposed as a
+ * Solid signal accessor so <For> reuses DOM nodes between pushes.
+ */
+export interface TabRecord {
+  id: number;
+  title: Accessor<string>;
+  url: Accessor<string>;
+  favicon: Accessor<string | null | undefined>;
+  is_loading: Accessor<boolean>;
+  is_playing_audio: Accessor<boolean>;
+  is_muted: Accessor<boolean>;
+  lazy: Accessor<boolean>;
+  update: (next: TabItem) => void;
 }
 
 export interface SuggestionItem {
@@ -72,6 +92,8 @@ export interface NowPlayingData {
   is_muted: boolean;
 }
 
+// Note: some action names (bookmark, focus_url, switch_tab:N, toggle_fullscreen,
+// exit_fullscreen) also arrive from the injected in-page shortcut script via Rust.
 export type OutboundMessage =
   | { type: "navigate"; url: string }
   | { type: "back" }
@@ -109,6 +131,7 @@ export type OutboundMessage =
   | { type: "remove_history"; url: string }
   | { type: "remove_bookmark"; url: string }
   | { type: "request_settings_data" }
+  | { type: "request_toolbar_state" }
   | { type: "check_updates" }
   | { type: "restart_to_update" }
   | { type: "toggle_gblock_global" }
@@ -139,7 +162,6 @@ declare global {
     __gbrowseFocusUrl?: () => void;
     __gbrowseOpenFind?: () => void;
     __gbrowseSetSuggestions?: (items: SuggestionItem[]) => void;
-    __gbrowseDownloadStatus?: (text: string, done: boolean) => void;
     __gbrowseSetDownloads?: (payload: DownloadsPayload) => void;
     __gbrowseSetActiveDownloads?: (count: number) => void;
     __gblockUpdate?: (

@@ -29,6 +29,9 @@ const SHORTCUT_SCRIPT: &str = r#"
   }, { capture: true, passive: true });
 
   window.addEventListener("keydown", (e) => {
+    // Ignore synthetic (page-generated) key events so web content can never
+    // fake shortcuts; only real user keypresses drive host actions.
+    if (!e.isTrusted) return;
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
@@ -455,7 +458,14 @@ pub fn set_webview_rounded_region(wv: &WebView, width_px: i32, height_px: i32, r
         let mut parent = HWND::default();
         let _ = wv.controller().ParentWindow(&mut parent);
         // Find the WebView2 widget child or clip the controller host HWND via bounds.
-        let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, radius_px * 2, radius_px * 2);
+        let rgn = CreateRoundRectRgn(
+            0,
+            0,
+            width_px + 1,
+            height_px + 1,
+            radius_px * 2,
+            radius_px * 2,
+        );
         if !rgn.is_invalid() {
             use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow, GetWindowRect};
             let mut child = GetWindow(parent, GW_CHILD).ok();
@@ -477,7 +487,8 @@ pub fn set_webview_rounded_region(wv: &WebView, width_px: i32, height_px: i32, r
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn set_webview_rounded_region(_wv: &WebView, _width_px: i32, _height_px: i32, _radius_px: i32) {}
+pub fn set_webview_rounded_region(_wv: &WebView, _width_px: i32, _height_px: i32, _radius_px: i32) {
+}
 
 #[cfg(target_os = "windows")]
 pub fn bring_to_front(wv: &WebView) {
@@ -503,24 +514,22 @@ pub fn bring_to_front(wv: &WebView) {
 pub fn bring_to_front(_wv: &WebView) {}
 
 #[cfg(target_os = "windows")]
-fn attach_fullscreen_listener(
-    wv: &WebView,
-    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
-) {
+fn attach_fullscreen_listener(wv: &WebView, proxy: tao::event_loop::EventLoopProxy<UserEvent>) {
     use webview2_com::ContainsFullScreenElementChangedEventHandler;
     use windows_core::BOOL;
     use wry::WebViewExtWindows;
 
     let core = wv.webview();
-    let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
-        if let Some(core) = sender {
-            let mut is_fs = BOOL::default();
-            if unsafe { core.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
-                let _ = proxy.send_event(UserEvent::FullscreenChanged(is_fs.as_bool()));
+    let handler =
+        ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(core) = sender {
+                let mut is_fs = BOOL::default();
+                if unsafe { core.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
+                    let _ = proxy.send_event(UserEvent::FullscreenChanged(is_fs.as_bool()));
+                }
             }
-        }
-        Ok(())
-    }));
+            Ok(())
+        }));
 
     let mut token: i64 = 0;
     unsafe {
@@ -529,11 +538,7 @@ fn attach_fullscreen_listener(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn attach_fullscreen_listener(
-    _wv: &WebView,
-    _proxy: tao::event_loop::EventLoopProxy<UserEvent>,
-) {
-}
+fn attach_fullscreen_listener(_wv: &WebView, _proxy: tao::event_loop::EventLoopProxy<UserEvent>) {}
 
 #[cfg(target_os = "windows")]
 fn attach_audio_listener(
@@ -579,12 +584,48 @@ fn attach_audio_listener(
 ) {
 }
 
+/// Shortcut commands a content page is allowed to trigger. Deliberately
+/// excludes every privileged `handle_action` arm (clear_history,
+/// toggle_gblock, open_filters, open_settings, open_downloads_folder,
+/// check_updates, restart_to_update, toggle_gblock_global) so web content
+/// can only drive navigation, tabs, zoom, and fullscreen.
+fn is_page_shortcut(cmd: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "new_tab",
+        "close_tab",
+        "focus_url",
+        "reload",
+        "find",
+        "bookmark",
+        "next_tab",
+        "prev_tab",
+        "reopen_tab",
+        "open_incognito",
+        "zoom_in",
+        "zoom_out",
+        "zoom_reset",
+        "back",
+        "forward",
+        "toggle_fullscreen",
+        "exit_fullscreen",
+    ];
+    if let Some(digit) = cmd.strip_prefix("switch_tab:")
+        && !digit.is_empty()
+        && digit.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    ALLOWED.contains(&cmd)
+}
+
+/// Favicons are fetched straight from the site itself — no third-party
+/// favicon service, so browsing stays between the user and the site.
 fn favicon_for(url: &str) -> Option<String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
     let host = extract_host(url)?;
-    Some(format!("https://www.google.com/s2/favicons?sz=32&domain={host}"))
+    Some(format!("https://{host}/favicon.ico"))
 }
 
 pub struct TabManager {
@@ -705,13 +746,18 @@ impl TabManager {
         let new_tab_proxy = proxy.clone();
         let ipc_proxy = proxy.clone();
 
-        let builder = with_system_theme(WebViewBuilder::new_with_web_context(web_context), incognito);
+        let builder =
+            with_system_theme(WebViewBuilder::new_with_web_context(web_context), incognito);
         // Load embedded settings.html via with_html so IPC never drops on Windows user paths containing spaces.
-        let is_embedded_settings = initial_url
+        // Recognize the settings page ONLY by its local file:// URL or the
+        // sentinel — a remote URL that merely ends with the same path (e.g.
+        // https://evil.com/g-browse/settings.html) must never be trusted.
+        let normalized_initial = initial_url
             .replace("%20", " ")
             .replace('\\', "/")
-            .to_lowercase()
-            .ends_with("/g-browse/settings.html")
+            .to_lowercase();
+        let is_embedded_settings = (normalized_initial.starts_with("file:///")
+            && normalized_initial.ends_with("/g-browse/settings.html"))
             || initial_url.eq_ignore_ascii_case(crate::storage::SETTINGS_SENTINEL);
         let builder = if is_embedded_settings {
             builder.with_html(include_str!("../ui/dist/settings.html"))
@@ -739,10 +785,20 @@ impl TabManager {
                             }
                         }
                         Some("shortcut") => {
-                            if let Some(cmd) = val.get("cmd").and_then(Value::as_str) {
+                            // Only the exact commands the injected shortcut
+                            // script generates may pass. Arbitrary web content
+                            // must never reach privileged handle_action arms
+                            // (history, g-block toggles, updater, spawns...).
+                            if let Some(cmd) = val.get("cmd").and_then(Value::as_str)
+                                && is_page_shortcut(cmd)
+                            {
                                 let _ = ipc_proxy.send_event(UserEvent::Shortcut(cmd.to_string()));
                             }
                         }
+                        // Privileged actions (settings data, history &
+                        // bookmark edits, updater, folder/filters) may only
+                        // ever originate from the embedded settings page —
+                        // never from arbitrary web content.
                         Some("request_settings_data")
                         | Some("open_filters")
                         | Some("open_downloads_folder")
@@ -751,8 +807,11 @@ impl TabManager {
                         | Some("remove_bookmark")
                         | Some("check_updates")
                         | Some("restart_to_update")
-                        | Some("toggle_gblock_global") => {
-                            let _ = ipc_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+                        | Some("toggle_gblock_global")
+                            if is_embedded_settings =>
+                        {
+                            let _ =
+                                ipc_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
                         }
                         Some("media_meta") => {
                             let title = val

@@ -1,4 +1,5 @@
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
+import type { Accessor, JSX, Setter } from "solid-js";
 import {
   ArrowDownUp,
   Bookmark,
@@ -13,10 +14,17 @@ import {
   Trash2,
 } from "lucide-solid";
 import { Logo } from "./components/Logo";
-import { postIpc, type SettingsData, type UpdateState } from "./ipc";
+import {
+  postIpc,
+  type BookmarkItem,
+  type HistoryItem,
+  type SettingsData,
+  type UpdateState,
+} from "./ipc";
 
 type Section = "settings" | "history" | "bookmarks";
 const PAGE_SIZE = 20;
+const FALLBACK_VERSION = "0.1.1";
 
 const btnClass =
   "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-input bg-bg-input px-3 text-xs font-semibold text-text transition-colors hover:enabled:bg-bg-hover disabled:cursor-default disabled:opacity-45";
@@ -38,10 +46,186 @@ function formatVisited(tsSecs: number): string {
   });
 }
 
+interface PagedListProps<T> {
+  heading: string;
+  headerAction?: JSX.Element;
+  searchPlaceholder: string;
+  emptyFilteredText: string;
+  emptyText: string;
+  items: Accessor<T[]>;
+  pageSize?: number;
+  query: Accessor<string>;
+  setQuery: Setter<string>;
+  descending: Accessor<boolean>;
+  setDescending: Setter<boolean>;
+  page: Accessor<number>;
+  setPage: Setter<number>;
+  onRemove: (item: T) => void;
+  row: (item: T, remove: () => void) => JSX.Element;
+}
+
+function PagedList<T>(props: PagedListProps<T>) {
+  const size = () => props.pageSize ?? PAGE_SIZE;
+  const totalPages = createMemo(() =>
+    Math.max(1, Math.ceil(props.items().length / size()))
+  );
+  const pagedItems = createMemo(() => {
+    const page = Math.min(props.page(), totalPages());
+    const start = (page - 1) * size();
+    return props.items().slice(start, start + size());
+  });
+
+  return (
+    <>
+      <div class="flex items-center justify-between gap-3">
+        <h1 class="text-[22px] font-bold text-text-strong">{props.heading}</h1>
+        {props.headerAction}
+      </div>
+
+      <div class="flex items-center gap-2.5">
+        <div class="flex h-[34px] flex-1 items-center gap-2 rounded-lg border border-border-input bg-bg-input px-3 text-text-dim focus-within:border-accent">
+          <Search size={14} stroke-width={2} />
+          <input
+            type="text"
+            class="flex-1 bg-transparent text-[13px] text-text outline-none"
+            value={props.query()}
+            placeholder={props.searchPlaceholder}
+            onInput={(e) => {
+              props.setQuery(e.currentTarget.value);
+              props.setPage(1);
+            }}
+          />
+        </div>
+        <button
+          type="button"
+          class={btnClass}
+          onClick={() => {
+            props.setDescending((v) => !v);
+            props.setPage(1);
+          }}
+        >
+          <ArrowDownUp size={14} stroke-width={2} />
+          {props.descending() ? "Newest first" : "Oldest first"}
+        </button>
+      </div>
+
+      <div class="overflow-hidden rounded-xl border border-border bg-bg-panel">
+        <Show
+          when={pagedItems().length > 0}
+          fallback={
+            <div class="px-4 py-8 text-center text-[13px] text-text-dim">
+              {props.query().trim() ? props.emptyFilteredText : props.emptyText}
+            </div>
+          }
+        >
+          <For each={pagedItems()}>
+            {(item) => props.row(item, () => props.onRemove(item))}
+          </For>
+        </Show>
+      </div>
+
+      <Show when={props.items().length > size()}>
+        <div class="flex items-center justify-between px-0.5 pt-0.5 text-xs text-text-muted">
+          <span>
+            Showing {(Math.min(props.page(), totalPages()) - 1) * size() + 1}–
+            {Math.min(
+              Math.min(props.page(), totalPages()) * size(),
+              props.items().length
+            )}{" "}
+            of {props.items().length}
+          </span>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class={btnClass}
+              disabled={props.page() <= 1}
+              onClick={() => props.setPage((p) => Math.max(1, p - 1))}
+            >
+              <ChevronLeft size={14} stroke-width={2} />
+              Prev
+            </button>
+            <span>
+              Page {Math.min(props.page(), totalPages())} / {totalPages()}
+            </span>
+            <button
+              type="button"
+              class={btnClass}
+              disabled={props.page() >= totalPages()}
+              onClick={() => props.setPage((p) => Math.min(totalPages(), p + 1))}
+            >
+              Next
+              <ChevronRight size={14} stroke-width={2} />
+            </button>
+          </div>
+        </div>
+      </Show>
+    </>
+  );
+}
+
+interface HistoryRowProps {
+  item: HistoryItem;
+  onRemove: () => void;
+}
+
+function HistoryRow(props: HistoryRowProps) {
+  return (
+    <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5 last:border-b-0">
+      <a class="group min-w-0 flex-1 no-underline" href={props.item.url}>
+        <div class="truncate text-[13px] font-semibold text-text-strong transition-colors group-hover:text-accent">
+          {props.item.title || props.item.url}
+        </div>
+        <div class="truncate text-[11px] text-text-muted">{props.item.url}</div>
+      </a>
+      <div class="flex shrink-0 items-center gap-2.5">
+        <span class="text-[11px] whitespace-nowrap tabular-nums text-text-dim">
+          {formatVisited(props.item.last_visited)}
+        </span>
+        <span class="text-[11px] text-text-muted">{props.item.visits}×</span>
+        <button
+          type="button"
+          class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-dim transition-colors hover:bg-red-500/15 hover:text-red-500"
+          title="Delete entry"
+          onClick={props.onRemove}
+        >
+          <Trash2 size={14} stroke-width={2} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface BookmarkRowProps {
+  item: BookmarkItem;
+  onRemove: () => void;
+}
+
+function BookmarkRow(props: BookmarkRowProps) {
+  return (
+    <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5 last:border-b-0">
+      <a class="group min-w-0 flex-1 no-underline" href={props.item.url}>
+        <div class="truncate text-[13px] font-semibold text-text-strong transition-colors group-hover:text-accent">
+          {props.item.title || props.item.url}
+        </div>
+        <div class="truncate text-[11px] text-text-muted">{props.item.url}</div>
+      </a>
+      <div class="flex shrink-0 items-center gap-2.5">
+        <span class="text-[11px] whitespace-nowrap tabular-nums text-text-dim">
+          {formatVisited(props.item.created_at)}
+        </span>
+        <button type="button" class={btnDangerClass} onClick={props.onRemove}>
+          <Trash2 size={14} stroke-width={2} />
+          Remove
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function SettingsApp() {
   const [section, setSection] = createSignal<Section>("settings");
   const [data, setData] = createSignal<SettingsData>({
-    version: "0.1.0",
+    version: FALLBACK_VERSION,
     gblock_enabled: true,
     history: [],
     bookmarks: [],
@@ -73,16 +257,6 @@ export function SettingsApp() {
     return list;
   });
 
-  const totalPages = createMemo(() =>
-    Math.max(1, Math.ceil(filteredHistory().length / PAGE_SIZE))
-  );
-
-  const pagedHistory = createMemo(() => {
-    const page = Math.min(historyPage(), totalPages());
-    const start = (page - 1) * PAGE_SIZE;
-    return filteredHistory().slice(start, start + PAGE_SIZE);
-  });
-
   const filteredBookmarks = createMemo(() => {
     const q = bookmarkQuery().trim().toLowerCase();
     const list = q
@@ -95,16 +269,6 @@ export function SettingsApp() {
       bookmarksNewestFirst() ? b.created_at - a.created_at : a.created_at - b.created_at
     );
     return list;
-  });
-
-  const bookmarkTotalPages = createMemo(() =>
-    Math.max(1, Math.ceil(filteredBookmarks().length / PAGE_SIZE))
-  );
-
-  const pagedBookmarks = createMemo(() => {
-    const page = Math.min(bookmarkPage(), bookmarkTotalPages());
-    const start = (page - 1) * PAGE_SIZE;
-    return filteredBookmarks().slice(start, start + PAGE_SIZE);
   });
 
   onMount(() => {
@@ -157,7 +321,7 @@ export function SettingsApp() {
             <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
               <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                 <span class="truncate text-[13px] font-semibold text-text-strong">
-                  G-browse v{data().version || "0.1.0"}
+                  G-browse v{data().version || FALLBACK_VERSION}
                 </span>
                 <span class="truncate text-[11px] text-text-muted">
                   {update().status === "checking"
@@ -274,244 +438,65 @@ export function SettingsApp() {
         </Show>
 
         <Show when={section() === "history"}>
-          <div class="flex items-center justify-between gap-3">
-            <h1 class="text-[22px] font-bold text-text-strong">History</h1>
-            <button
-              type="button"
-              class={btnDangerClass}
-              onClick={() => {
-                setData((prev) => ({ ...prev, history: [] }));
-                setHistoryPage(1);
-                postIpc({ type: "clear_history" });
-              }}
-            >
-              <Trash2 size={14} stroke-width={2} />
-              Clear history
-            </button>
-          </div>
-
-          <div class="flex items-center gap-2.5">
-            <div class="flex h-[34px] flex-1 items-center gap-2 rounded-lg border border-border-input bg-bg-input px-3 text-text-dim focus-within:border-accent">
-              <Search size={14} stroke-width={2} />
-              <input
-                type="text"
-                class="flex-1 bg-transparent text-[13px] text-text outline-none"
-                value={historyQuery()}
-                placeholder="Search history by title or URL…"
-                onInput={(e) => {
-                  setHistoryQuery(e.currentTarget.value);
+          <PagedList
+            heading="History"
+            headerAction={
+              <button
+                type="button"
+                class={btnDangerClass}
+                onClick={() => {
+                  setData((prev) => ({ ...prev, history: [] }));
                   setHistoryPage(1);
+                  postIpc({ type: "clear_history" });
                 }}
-              />
-            </div>
-            <button
-              type="button"
-              class={btnClass}
-              onClick={() => {
-                setNewestFirst((v) => !v);
-                setHistoryPage(1);
-              }}
-            >
-              <ArrowDownUp size={14} stroke-width={2} />
-              {newestFirst() ? "Newest first" : "Oldest first"}
-            </button>
-          </div>
-
-          <div class="overflow-hidden rounded-xl border border-border bg-bg-panel">
-            <Show
-              when={pagedHistory().length > 0}
-              fallback={
-                <div class="px-4 py-8 text-center text-[13px] text-text-dim">
-                  {historyQuery().trim()
-                    ? "No matching history entries"
-                    : "No browsing history yet"}
-                </div>
-              }
-            >
-              <For each={pagedHistory()}>
-                {(item) => (
-                  <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5 last:border-b-0">
-                    <a class="group min-w-0 flex-1 no-underline" href={item.url}>
-                      <div class="truncate text-[13px] font-semibold text-text-strong transition-colors group-hover:text-accent">
-                        {item.title || item.url}
-                      </div>
-                      <div class="truncate text-[11px] text-text-muted">{item.url}</div>
-                    </a>
-                    <div class="flex shrink-0 items-center gap-2.5">
-                      <span class="text-[11px] whitespace-nowrap tabular-nums text-text-dim">
-                        {formatVisited(item.last_visited)}
-                      </span>
-                      <span class="text-[11px] text-text-muted">{item.visits}×</span>
-                      <button
-                        type="button"
-                        class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-dim transition-colors hover:bg-red-500/15 hover:text-red-500"
-                        title="Delete entry"
-                        onClick={() => {
-                          setData((prev) => ({
-                            ...prev,
-                            history: prev.history.filter((h) => h.url !== item.url),
-                          }));
-                          postIpc({ type: "remove_history", url: item.url });
-                        }}
-                      >
-                        <Trash2 size={14} stroke-width={2} />
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </For>
-            </Show>
-          </div>
-
-          <Show when={filteredHistory().length > PAGE_SIZE}>
-            <div class="flex items-center justify-between px-0.5 pt-0.5 text-xs text-text-muted">
-              <span>
-                Showing {(Math.min(historyPage(), totalPages()) - 1) * PAGE_SIZE + 1}–
-                {Math.min(
-                  Math.min(historyPage(), totalPages()) * PAGE_SIZE,
-                  filteredHistory().length
-                )}{" "}
-                of {filteredHistory().length}
-              </span>
-              <div class="flex items-center gap-2">
-                <button
-                  type="button"
-                  class={btnClass}
-                  disabled={historyPage() <= 1}
-                  onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
-                >
-                  <ChevronLeft size={14} stroke-width={2} />
-                  Prev
-                </button>
-                <span>
-                  Page {Math.min(historyPage(), totalPages())} / {totalPages()}
-                </span>
-                <button
-                  type="button"
-                  class={btnClass}
-                  disabled={historyPage() >= totalPages()}
-                  onClick={() => setHistoryPage((p) => Math.min(totalPages(), p + 1))}
-                >
-                  Next
-                  <ChevronRight size={14} stroke-width={2} />
-                </button>
-              </div>
-            </div>
-          </Show>
+              >
+                <Trash2 size={14} stroke-width={2} />
+                Clear history
+              </button>
+            }
+            searchPlaceholder="Search history by title or URL…"
+            emptyFilteredText="No matching history entries"
+            emptyText="No browsing history yet"
+            items={filteredHistory}
+            query={historyQuery}
+            setQuery={setHistoryQuery}
+            descending={newestFirst}
+            setDescending={setNewestFirst}
+            page={historyPage}
+            setPage={setHistoryPage}
+            onRemove={(item) => {
+              setData((prev) => ({
+                ...prev,
+                history: prev.history.filter((h) => h.url !== item.url),
+              }));
+              postIpc({ type: "remove_history", url: item.url });
+            }}
+            row={(item, remove) => <HistoryRow item={item} onRemove={remove} />}
+          />
         </Show>
 
         <Show when={section() === "bookmarks"}>
-          <div class="flex items-center justify-between gap-3">
-            <h1 class="text-[22px] font-bold text-text-strong">Bookmarks</h1>
-          </div>
-
-          <div class="flex items-center gap-2.5">
-            <div class="flex h-[34px] flex-1 items-center gap-2 rounded-lg border border-border-input bg-bg-input px-3 text-text-dim focus-within:border-accent">
-              <Search size={14} stroke-width={2} />
-              <input
-                type="text"
-                class="flex-1 bg-transparent text-[13px] text-text outline-none"
-                value={bookmarkQuery()}
-                placeholder="Search bookmarks by title or URL…"
-                onInput={(e) => {
-                  setBookmarkQuery(e.currentTarget.value);
-                  setBookmarkPage(1);
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              class={btnClass}
-              onClick={() => {
-                setBookmarksNewestFirst((v) => !v);
-                setBookmarkPage(1);
-              }}
-            >
-              <ArrowDownUp size={14} stroke-width={2} />
-              {bookmarksNewestFirst() ? "Newest first" : "Oldest first"}
-            </button>
-          </div>
-
-          <div class="overflow-hidden rounded-xl border border-border bg-bg-panel">
-            <Show
-              when={pagedBookmarks().length > 0}
-              fallback={
-                <div class="px-4 py-8 text-center text-[13px] text-text-dim">
-                  {bookmarkQuery().trim()
-                    ? "No matching bookmarks"
-                    : "No bookmarks saved yet — click ★ in the URL bar"}
-                </div>
-              }
-            >
-              <For each={pagedBookmarks()}>
-                {(item) => (
-                  <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5 last:border-b-0">
-                    <a class="group min-w-0 flex-1 no-underline" href={item.url}>
-                      <div class="truncate text-[13px] font-semibold text-text-strong transition-colors group-hover:text-accent">
-                        {item.title || item.url}
-                      </div>
-                      <div class="truncate text-[11px] text-text-muted">{item.url}</div>
-                    </a>
-                    <div class="flex shrink-0 items-center gap-2.5">
-                      <span class="text-[11px] whitespace-nowrap tabular-nums text-text-dim">
-                        {formatVisited(item.created_at)}
-                      </span>
-                      <button
-                        type="button"
-                        class={btnDangerClass}
-                        onClick={() => {
-                          setData((prev) => ({
-                            ...prev,
-                            bookmarks: prev.bookmarks.filter((b) => b.url !== item.url),
-                          }));
-                          postIpc({ type: "remove_bookmark", url: item.url });
-                        }}
-                      >
-                        <Trash2 size={14} stroke-width={2} />
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </For>
-            </Show>
-          </div>
-
-          <Show when={filteredBookmarks().length > PAGE_SIZE}>
-            <div class="flex items-center justify-between px-0.5 pt-0.5 text-xs text-text-muted">
-              <span>
-                Showing {(Math.min(bookmarkPage(), bookmarkTotalPages()) - 1) * PAGE_SIZE + 1}–
-                {Math.min(
-                  Math.min(bookmarkPage(), bookmarkTotalPages()) * PAGE_SIZE,
-                  filteredBookmarks().length
-                )}{" "}
-                of {filteredBookmarks().length}
-              </span>
-              <div class="flex items-center gap-2">
-                <button
-                  type="button"
-                  class={btnClass}
-                  disabled={bookmarkPage() <= 1}
-                  onClick={() => setBookmarkPage((p) => Math.max(1, p - 1))}
-                >
-                  <ChevronLeft size={14} stroke-width={2} />
-                  Prev
-                </button>
-                <span>
-                  Page {Math.min(bookmarkPage(), bookmarkTotalPages())} / {bookmarkTotalPages()}
-                </span>
-                <button
-                  type="button"
-                  class={btnClass}
-                  disabled={bookmarkPage() >= bookmarkTotalPages()}
-                  onClick={() => setBookmarkPage((p) => Math.min(bookmarkTotalPages(), p + 1))}
-                >
-                  Next
-                  <ChevronRight size={14} stroke-width={2} />
-                </button>
-              </div>
-            </div>
-          </Show>
+          <PagedList
+            heading="Bookmarks"
+            searchPlaceholder="Search bookmarks by title or URL…"
+            emptyFilteredText="No matching bookmarks"
+            emptyText="No bookmarks saved yet — click ★ in the URL bar"
+            items={filteredBookmarks}
+            query={bookmarkQuery}
+            setQuery={setBookmarkQuery}
+            descending={bookmarksNewestFirst}
+            setDescending={setBookmarksNewestFirst}
+            page={bookmarkPage}
+            setPage={setBookmarkPage}
+            onRemove={(item) => {
+              setData((prev) => ({
+                ...prev,
+                bookmarks: prev.bookmarks.filter((b) => b.url !== item.url),
+              }));
+              postIpc({ type: "remove_bookmark", url: item.url });
+            }}
+            row={(item, remove) => <BookmarkRow item={item} onRemove={remove} />}
+          />
         </Show>
       </main>
     </div>

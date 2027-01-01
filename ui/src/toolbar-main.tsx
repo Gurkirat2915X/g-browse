@@ -1,9 +1,225 @@
+import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
-import { ToolbarApp } from "./ToolbarApp";
+import { ToolbarApp, type ToolbarBridge } from "./ToolbarApp";
+import {
+  postIpc,
+  type NowPlayingData,
+  type SuggestionItem,
+  type TabItem,
+  type TabRecord,
+} from "./ipc";
 import "./styles/theme.css";
 import "./styles/toolbar.css";
 
+function createTabRecord(tab: TabItem): TabRecord {
+  const [title, setTitle] = createSignal(tab.title);
+  const [url, setUrl] = createSignal(tab.url);
+  const [favicon, setFavicon] = createSignal<string | null | undefined>(tab.favicon);
+  const [isLoading, setIsLoading] = createSignal(tab.is_loading);
+  const [isPlayingAudio, setIsPlayingAudio] = createSignal(tab.is_playing_audio);
+  const [isMuted, setIsMuted] = createSignal(tab.is_muted);
+  const [lazy, setLazy] = createSignal(tab.lazy);
+  return {
+    id: tab.id,
+    title,
+    url,
+    favicon,
+    is_loading: isLoading,
+    is_playing_audio: isPlayingAudio,
+    is_muted: isMuted,
+    lazy,
+    update(next) {
+      setTitle(next.title);
+      setUrl(next.url);
+      setFavicon(next.favicon);
+      setIsLoading(next.is_loading);
+      setIsPlayingAudio(next.is_playing_audio);
+      setIsMuted(next.is_muted);
+      setLazy(next.lazy);
+    },
+  };
+}
+
+// Rust pushes state into this webview via evaluate_script calls to the
+// window.__gbrowse* callbacks, starting immediately after the webview is built
+// (src/main.rs) — potentially before this bundle executes or before the
+// component mounts. All signals and callbacks therefore live at module scope,
+// not inside onMount, so early pushes land in live signals instead of being
+// dropped. ToolbarApp additionally sends a `request_toolbar_state` handshake on
+// mount so Rust re-syncs anything pushed before the bundle ran.
+const [tabs, setTabs] = createSignal<TabRecord[]>([]);
+const [activeId, setActiveId] = createSignal(0);
+const [url, setUrl] = createSignal("");
+const [isLoading, setIsLoading] = createSignal(false);
+const [isBookmarked, setIsBookmarked] = createSignal(false);
+const [incognito, setIncognito] = createSignal(false);
+const [canGoBack, setCanGoBack] = createSignal(false);
+const [canGoForward, setCanGoForward] = createSignal(false);
+
+const [gblockEnabled, setGblockEnabled] = createSignal(true);
+const [gblockCount, setGblockCount] = createSignal(0);
+const [nowPlaying, setNowPlaying] = createSignal<NowPlayingData>({
+  is_playing: false,
+  tab_id: 0,
+  title: "",
+  artist: "",
+  artwork: "",
+  is_muted: false,
+});
+const [bands, setBands] = createSignal<number[]>([0, 0, 0, 0, 0, 0]);
+
+const [findOpen, setFindOpen] = createSignal(false);
+const [findQuery, setFindQuery] = createSignal("");
+
+const [suggestions, setSuggestions] = createSignal<SuggestionItem[]>([]);
+const [selectedSuggestion, setSelectedSuggestion] = createSignal(-1);
+
+const [activeDownloads, setActiveDownloads] = createSignal(0);
+
+let urlInputEl: HTMLInputElement | undefined;
+let findInputEl: HTMLInputElement | undefined;
+
+// Rust re-serializes the full tab list on every push, so reconcile into
+// stable per-tab records keyed by id: create missing records, update existing
+// records' signals in place, drop records for tabs that are gone.
+const tabRecords = new Map<number, TabRecord>();
+
+const closeSuggestions = () => {
+  setSuggestions([]);
+  setSelectedSuggestion(-1);
+};
+
+const openFind = () => {
+  closeSuggestions();
+  postIpc({ type: "gblock_popup_close" });
+  setFindOpen(true);
+  setTimeout(() => {
+    findInputEl?.focus();
+    findInputEl?.select();
+  }, 10);
+};
+
+const focusUrl = () => {
+  urlInputEl?.focus();
+  urlInputEl?.select();
+};
+
+const bridge: ToolbarBridge = {
+  tabs,
+  activeId,
+  url,
+  setUrl,
+  isLoading,
+  isBookmarked,
+  incognito,
+  canGoBack,
+  canGoForward,
+  gblockEnabled,
+  gblockCount,
+  nowPlaying,
+  bands,
+  findOpen,
+  setFindOpen,
+  findQuery,
+  setFindQuery,
+  suggestions,
+  selectedSuggestion,
+  setSelectedSuggestion,
+  activeDownloads,
+  setUrlInput: (el) => {
+    urlInputEl = el;
+  },
+  setFindInput: (el) => {
+    findInputEl = el;
+  },
+  urlInput: () => urlInputEl,
+  closeSuggestions,
+  openFind,
+  focusUrl,
+};
+
+window.__gbrowseSetTabs = (payload) => {
+  const ordered: TabRecord[] = [];
+  for (const tab of payload.tabs) {
+    let record = tabRecords.get(tab.id);
+    if (!record) {
+      record = createTabRecord(tab);
+      tabRecords.set(tab.id, record);
+    } else {
+      record.update(tab);
+    }
+    ordered.push(record);
+  }
+  const present = new Set(payload.tabs.map((tab) => tab.id));
+  for (const id of [...tabRecords.keys()]) {
+    if (!present.has(id)) tabRecords.delete(id);
+  }
+  setTabs(ordered);
+  setActiveId(payload.active_id);
+};
+
+window.__gbrowseSetUrl = (nextUrl) => {
+  if (document.activeElement !== urlInputEl) {
+    setUrl(nextUrl);
+  }
+};
+
+window.__gbrowseSetLoading = (loading) => {
+  setIsLoading(Boolean(loading));
+};
+
+window.__gbrowseSetBookmarked = (bookmarked) => {
+  setIsBookmarked(Boolean(bookmarked));
+};
+
+window.__gbrowseSetNavState = (back, fwd) => {
+  setCanGoBack(Boolean(back));
+  setCanGoForward(Boolean(fwd));
+};
+
+window.__gbrowseSetIncognito = (on) => {
+  const enabled = Boolean(on);
+  setIncognito(enabled);
+  // Also flips the dataset consumed by the incognito theme override
+  // (theme.css `:root[data-incognito="true"]`); keep this path so the
+  // request_toolbar_state re-send re-applies theming.
+  if (enabled) {
+    document.documentElement.dataset.incognito = "true";
+  } else {
+    delete document.documentElement.dataset.incognito;
+  }
+};
+
+window.__gbrowseFocusUrl = focusUrl;
+window.__gbrowseOpenFind = openFind;
+
+window.__gbrowseSetSuggestions = (items) => {
+  if (document.activeElement !== urlInputEl || !items?.length) {
+    closeSuggestions();
+    return;
+  }
+  setSuggestions(items);
+  setSelectedSuggestion(-1);
+};
+
+window.__gbrowseSetActiveDownloads = (count) => {
+  setActiveDownloads(count || 0);
+};
+
+window.__gblockUpdate = (enabled, count) => {
+  setGblockEnabled(Boolean(enabled));
+  setGblockCount(count || 0);
+};
+
+window.__gbrowseSetNowPlaying = (payload) => {
+  if (payload) setNowPlaying(payload);
+};
+
+window.__gbrowseSetAudioBands = (next) => {
+  if (Array.isArray(next)) setBands(next);
+};
+
 const root = document.getElementById("root");
 if (root) {
-  render(() => <ToolbarApp />, root);
+  render(() => <ToolbarApp bridge={bridge} />, root);
 }

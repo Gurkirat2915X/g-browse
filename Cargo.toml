@@ -1,10 +1,11 @@
 [package]
 name = "g-browse"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
 serde_json = "1.0.157"
+sha2 = "0.10"
 tao = "0.38.0"
 ureq = "2"
 wry = "0.58.2"

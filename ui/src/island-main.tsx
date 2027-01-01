@@ -1,7 +1,8 @@
-import { createSignal, onCleanup, onMount } from "solid-js";
+import { createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { DynamicIslandMenu } from "./components/DynamicIslandMenu";
 import { postIpc, type NowPlayingData } from "./ipc";
+import { createPopupShell } from "./popupShell";
 import "./styles/theme.css";
 import "./styles/toolbar.css";
 
@@ -15,29 +16,19 @@ function IslandPopupApp() {
     is_muted: false,
   });
 
-  const [bands, setBands] = createSignal<number[]>([0.2, 0.35, 0.5, 0.4, 0.3, 0.2]);
+  const [bands, setBands] = createSignal<number[]>([0, 0, 0, 0, 0, 0]);
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") postIpc({ type: "island_popup_close" });
-  };
-  const onBlur = () => postIpc({ type: "island_popup_close" });
+  createPopupShell({ closeMessage: { type: "island_popup_close" } });
 
   onMount(() => {
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("blur", onBlur);
     window.__gbrowseSetNowPlaying = (payload) => {
       if (payload) setData(payload);
     };
     window.__gbrowseSetAudioBands = (next) => {
       if (Array.isArray(next)) setBands(next);
     };
-  });
-
-  onCleanup(() => {
-    window.removeEventListener("keydown", onKeyDown);
-    window.removeEventListener("blur", onBlur);
   });
 
   return (
