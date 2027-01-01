@@ -91,13 +91,13 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
         </div>
 
         <span
-          class="flex h-5 shrink-0 items-center gap-[5px] pl-1"
+          class="flex h-5 shrink-0 items-center gap-[3px] pl-1"
           aria-hidden="true"
           data-waveform-bars={MENU_BAND_COUNT}
         >
           {Array.from({ length: MENU_BAND_COUNT }, (_, i) => (
             <span
-              class="h-4 w-[1.5px] origin-center rounded-full transition-transform duration-75 ease-out"
+              class="h-4 w-[2px] origin-center rounded-full transition-transform duration-[120ms] ease-out"
               data-waveform-bar="true"
               style={{
                 transform: `scaleY(${barScale(i).toFixed(3)})`,

@@ -182,12 +182,23 @@ fn compute_bands(samples: &[f32], sample_rate: f32, smoothed: &mut [f32; BAND_CO
         let avg = sum / count;
         // Boost higher bands slightly so vocals & hats read nicely alongside bass kicks.
         let tilt = 1.0 + (b as f32) * 0.45;
-        let norm = ((avg * tilt) / 14.0).clamp(0.0, 1.0);
-        // Fast attack, smooth decay for silky beat response.
-        if norm > smoothed[b] {
-            smoothed[b] = smoothed[b] * 0.35 + norm * 0.65;
+        let raw = ((avg * tilt) / 14.0).clamp(0.0, 1.0);
+        // Soft noise floor: quiet background energy decays to zero instead of
+        // flickering the bars, while real low-volume passages stay responsive.
+        let gate = 0.03f32;
+        let norm = ((raw - gate) / (1.0 - gate)).clamp(0.0, 1.0);
+        // Snappy attack for beats, gentler damping for quiet passages so low
+        // audio doesn't jitter on every meter tick.
+        let low_level = norm < 0.28 && smoothed[b] < 0.28;
+        let (attack, decay) = if low_level {
+            (0.34, 0.10)
         } else {
-            smoothed[b] = smoothed[b] * 0.78 + norm * 0.22;
+            (0.65, 0.24)
+        };
+        if norm > smoothed[b] {
+            smoothed[b] += (norm - smoothed[b]) * attack;
+        } else {
+            smoothed[b] += (norm - smoothed[b]) * decay;
         }
     }
 }
@@ -484,6 +495,21 @@ mod tests {
                     "neighbor band {band} too strong: {smoothed:?}"
                 );
             }
+        }
+    }
+
+    /// Quiet levels decay gently instead of snapping tick-to-tick, which keeps
+    /// the waveform calm in low-volume passages.
+    #[test]
+    fn low_level_smoothing_damps_jitter() {
+        let samples = [0.0f32; FFT_SIZE];
+        let mut smoothed = [0.2f32; BAND_COUNT];
+        compute_bands(&samples, 48_000.0, &mut smoothed);
+        for (band, value) in smoothed.iter().enumerate() {
+            assert!(
+                (*value - 0.18).abs() < 1e-4,
+                "band {band} should decay slowly at low level: {smoothed:?}"
+            );
         }
     }
 

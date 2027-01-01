@@ -56,13 +56,13 @@ export function DynamicIslandPill(props: DynamicIslandPillProps) {
       </Show>
 
       <span
-        class="flex h-3 items-center gap-[3px]"
+        class="flex h-3 items-center gap-[2px]"
         aria-hidden="true"
         data-pill-waveform={PILL_BAND_INDICES.length}
       >
         {PILL_BAND_INDICES.map((bandIdx) => (
           <span
-            class="h-2.5 w-[1.5px] origin-center rounded-full transition-transform duration-75 ease-out"
+            class="h-2.5 w-[2px] origin-center rounded-full transition-transform duration-[120ms] ease-out"
             style={{
               transform: `scaleY(${barScale(bandIdx).toFixed(3)})`,
               background: "rgb(var(--np-accent-rgb, 139, 92, 246))",
