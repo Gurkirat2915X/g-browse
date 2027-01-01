@@ -4,6 +4,7 @@ mod audio_meter;
 mod downloads;
 mod gshield;
 mod media;
+mod permissions;
 mod storage;
 mod tabs;
 mod updater;
@@ -26,6 +27,7 @@ use audio_meter::{AudioMeter, BAND_COUNT};
 use downloads::{DownloadManager, DownloadOps, reveal_in_explorer};
 use gshield::GShieldEngine;
 use media::{MediaCommand, MediaController};
+use permissions::{PermissionBroker, PermissionDecision};
 use storage::{
     HOME_SENTINEL, SETTINGS_SENTINEL, Storage, downloads_dir, home_page_url, is_home_url,
     is_settings_url, profile_dir, settings_page_url,
@@ -40,6 +42,15 @@ const DOWNLOADS_POPUP_WIDTH: f64 = 330.0;
 const DOWNLOADS_POPUP_HEIGHT: f64 = 320.0;
 const ISLAND_POPUP_WIDTH: f64 = 324.0;
 const ISLAND_POPUP_HEIGHT: f64 = 166.0;
+const PERMISSION_POPUP_WIDTH: f64 = 384.0;
+const PERMISSION_POPUP_HEIGHT: f64 = 212.0;
+
+fn permission_popup_rect(_window_width: f64, toolbar_height: f64) -> Rect {
+    Rect {
+        position: LogicalPosition::new(12.0, toolbar_height + 8.0).into(),
+        size: LogicalSize::new(PERMISSION_POPUP_WIDTH, PERMISSION_POPUP_HEIGHT).into(),
+    }
+}
 
 fn island_popup_rect(window_width: f64, toolbar_height: f64) -> Rect {
     let x = (window_width - ISLAND_POPUP_WIDTH - 120.0).max(8.0);
@@ -126,6 +137,7 @@ pub enum UserEvent {
         selector: String,
     },
     OpenInNewTab(String),
+    PermissionRequested,
     DownloadStarted {
         id: u64,
         path: PathBuf,
@@ -414,6 +426,7 @@ fn push_settings_data(
         "gshield_enabled": gshield.is_global_enabled(),
         "history": storage.history_json(),
         "bookmarks": storage.bookmarks_json(),
+        "permissions": storage.permissions_json(),
         "gshield_rules": gshield.rules_count(),
         "downloads_dir": downloads_dir().to_string_lossy(),
     });
@@ -610,6 +623,31 @@ fn main() -> wry::Result<()> {
     let _ = downloads_popup.set_visible(false);
     let mut downloads_popup_open = false;
 
+    // Site permission prompt overlay (appears under the left side of the toolbar)
+    let permission_popup_proxy = proxy.clone();
+    let permission_popup_builder = tabs::with_system_theme(WebViewBuilder::new(), incognito);
+    let permission_popup_builder = if incognito {
+        permission_popup_builder
+            .with_initialization_script("window.__gbrowseInitialIncognito = true;")
+    } else {
+        permission_popup_builder
+    };
+    let permission_popup =
+        tabs::debug_port_builder(permission_popup_builder, "GBROWSE_SHELL_DEBUG_PORT")
+            .with_html(include_str!("../ui/dist/permission.html"))
+            .with_bounds(permission_popup_rect(
+                initial_size.width,
+                current_toolbar_height,
+            ))
+            .with_ipc_handler(move |req| {
+                let _ = permission_popup_proxy
+                    .send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+            })
+            .build_as_child(&window)?;
+    let _ = permission_popup.set_visible(false);
+    let mut permission_popup_open = false;
+    let mut shown_permission_id: Option<u64> = None;
+
     // Floating media controls popup overlay
     let island_popup_proxy = proxy.clone();
     let island_popup = tabs::debug_port_builder(
@@ -705,7 +743,9 @@ fn main() -> wry::Result<()> {
     let gshield = GShieldEngine::load(incognito, proxy.clone());
 
     // Load session, history & bookmarks (debounced saves for smooth browsing; skipped in Incognito)
-    let mut storage = Storage::load();
+    let mut storage = Storage::load(incognito);
+    let permission_store = storage.permission_handle();
+    let permission_broker = PermissionBroker::new();
     let mut session_dirty = false;
     let mut last_session_save = Instant::now();
     let mut last_gshield_ui = Instant::now() - Duration::from_secs(1);
@@ -762,6 +802,8 @@ fn main() -> wry::Result<()> {
         &gshield,
         &last_download_dir,
         &download_ops,
+        &permission_store,
+        &permission_broker,
         incognito,
         bounds,
     )?;
@@ -794,7 +836,8 @@ fn main() -> wry::Result<()> {
                             manager: &TabManager,
                             tb_height: f64,
                             gb_open: bool,
-                            dl_open: bool| {
+                            dl_open: bool,
+                            perm_open: bool| {
             let sz = window_logical();
             let _ = toolbar.set_bounds(toolbar_rect(sz.width, tb_height));
             manager.resize_active(sz.width, sz.height, tb_height);
@@ -806,6 +849,10 @@ fn main() -> wry::Result<()> {
             if dl_open {
                 let _ = downloads_popup.set_bounds(downloads_popup_rect(sz.width, tb_height));
                 tabs::bring_to_front(&downloads_popup);
+            }
+            if perm_open {
+                let _ = permission_popup.set_bounds(permission_popup_rect(sz.width, tb_height));
+                tabs::bring_to_front(&permission_popup);
             }
         };
 
@@ -820,6 +867,42 @@ fn main() -> wry::Result<()> {
             }
             let _ = island_popup.set_visible(false);
         };
+
+        // Shows the permission prompt for the active tab's first queued
+        // request, or hides it when there is nothing to answer.
+        macro_rules! refresh_permission_prompt {
+            () => {{
+                let active_id = manager.active_tab().map(|t| t.id);
+                let next = active_id.and_then(|id| permission_broker.front_for_tab(id));
+                match next {
+                    Some(info) => {
+                        let changed =
+                            !permission_popup_open || shown_permission_id != Some(info.id);
+                        if changed {
+                            shown_permission_id = Some(info.id);
+                            if let Ok(encoded) = serde_json::to_string(&info.to_json(incognito)) {
+                                let _ = permission_popup.evaluate_script(&format!(
+                                    "window.__gbrowseSetPermissionPrompt && window.__gbrowseSetPermissionPrompt({encoded});"
+                                ));
+                            }
+                            let sz = window_logical();
+                            let _ = permission_popup
+                                .set_bounds(permission_popup_rect(sz.width, current_toolbar_height));
+                            let _ = permission_popup.set_visible(true);
+                            permission_popup_open = true;
+                        }
+                        tabs::bring_to_front(&permission_popup);
+                    }
+                    None => {
+                        if permission_popup_open {
+                            permission_popup_open = false;
+                            let _ = permission_popup.set_visible(false);
+                        }
+                        shown_permission_id = None;
+                    }
+                }
+            }};
+        }
 
         // Rate-limits page-triggerable `open_incognito` spawns (see the
         // shortcut whitelist in tabs.rs) to one window per 2 seconds.
@@ -849,6 +932,8 @@ fn main() -> wry::Result<()> {
                     &gshield,
                     &last_download_dir,
                     &download_ops,
+                    &permission_store,
+                    &permission_broker,
                     incognito,
                     bounds,
                 );
@@ -875,6 +960,7 @@ fn main() -> wry::Result<()> {
                 if $focus {
                     let _ = toolbar.evaluate_script("window.__gbrowseFocusUrl();");
                 }
+                refresh_permission_prompt!();
             }};
         }
 
@@ -901,6 +987,9 @@ fn main() -> wry::Result<()> {
             }
             "close_active_tab" | "close_tab" => {
                 let idx = manager.active_index;
+                if let Some(id) = manager.active_tab().map(|t| t.id) {
+                    permission_broker.deny_tab(id);
+                }
                 if manager.tabs.len() <= 1 {
                     let _ = manager.close_at(idx);
                     manager.add_lazy_tab(home_url.clone(), "New Tab".to_string());
@@ -929,19 +1018,31 @@ fn main() -> wry::Result<()> {
                 }
             }
             "back" => {
+                if let Some(id) = manager.active_tab().map(|t| t.id) {
+                    permission_broker.deny_tab(id);
+                }
                 if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
                     let _ = wv.evaluate_script("history.back()");
                 }
+                refresh_permission_prompt!();
             }
             "forward" => {
+                if let Some(id) = manager.active_tab().map(|t| t.id) {
+                    permission_broker.deny_tab(id);
+                }
                 if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
                     let _ = wv.evaluate_script("history.forward()");
                 }
+                refresh_permission_prompt!();
             }
             "reload" => {
+                if let Some(id) = manager.active_tab().map(|t| t.id) {
+                    permission_broker.deny_tab(id);
+                }
                 if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
                     let _ = wv.evaluate_script("location.reload()");
                 }
+                refresh_permission_prompt!();
             }
             "stop" => {
                 if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
@@ -953,6 +1054,9 @@ fn main() -> wry::Result<()> {
                 sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
             }
             "home" => {
+                if let Some(id) = manager.active_tab().map(|t| t.id) {
+                    permission_broker.deny_tab(id);
+                }
                 if let Some(tab) = manager.active_tab_mut() {
                     tab.url = home_url.clone();
                     tab.blocked_count = 0;
@@ -967,6 +1071,7 @@ fn main() -> wry::Result<()> {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                 }
                 sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                refresh_permission_prompt!();
             }
             "focus_url" => {
                 let _ = toolbar.focus();
@@ -989,13 +1094,16 @@ fn main() -> wry::Result<()> {
                 if let Some(tab) = manager.active_tab_mut()
                     && !is_home_url(&tab.url, &home_url) {
                         let _enabled = gshield.toggle_site(&tab.url);
+                        let tab_id = tab.id;
                         tab.blocked_count = 0;
                         if let Some(wv) = &tab.webview {
                             let _ = wv.evaluate_script("location.reload()");
                         }
+                        permission_broker.deny_tab(tab_id);
                     }
                 push_gshield_state_to_tabs(&manager, &gshield);
                 sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                refresh_permission_prompt!();
             }
             "open_filters" => {
                 let path = gshield::custom_rules_path();
@@ -1128,6 +1236,7 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                permission_broker.deny_all();
                 if !incognito {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                 }
@@ -1174,6 +1283,13 @@ fn main() -> wry::Result<()> {
                         );
                         tabs::bring_to_front(&island_popup);
                     }
+                    if permission_popup_open {
+                        let _ = permission_popup.set_bounds(permission_popup_rect(
+                            logical.width,
+                            current_toolbar_height,
+                        ));
+                        tabs::bring_to_front(&permission_popup);
+                    }
                 }
                 if let Some(sp) = &splash {
                     let _ = sp.set_bounds(Rect {
@@ -1195,6 +1311,11 @@ fn main() -> wry::Result<()> {
                 activate_and_sync!(idx, save: true, focus_url: false);
             }
 
+            Event::UserEvent(UserEvent::PermissionRequested) => {
+                permission_broker.resolve_auto_decisions();
+                refresh_permission_prompt!();
+            }
+
             Event::UserEvent(UserEvent::ToolbarIpc(body)) => {
                 let Ok(value) = serde_json::from_str::<Value>(&body) else {
                     return;
@@ -1203,6 +1324,9 @@ fn main() -> wry::Result<()> {
                     Some("navigate") => {
                         if let Some(raw) = value.get("url").and_then(Value::as_str) {
                             let target = normalize_url(raw, &home_url, &settings_url);
+                            if let Some(id) = manager.active_tab().map(|t| t.id) {
+                                permission_broker.deny_tab(id);
+                            }
                             if let Some(tab) = manager.active_tab_mut() {
                                 tab.url = target.clone();
                                 tab.blocked_count = 0;
@@ -1217,6 +1341,7 @@ fn main() -> wry::Result<()> {
                                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                                 }
                                 sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                                refresh_permission_prompt!();
                             }
                         }
                     Some("select_tab") => {
@@ -1230,6 +1355,7 @@ fn main() -> wry::Result<()> {
                         if let Some(id) = value.get("id").and_then(Value::as_u64)
                             && let Some(idx) = manager.find_index_by_id(id)
                         {
+                            permission_broker.deny_tab(id);
                             if manager.tabs.len() <= 1 {
                                 let _ = manager.close_at(idx);
                                 manager.add_lazy_tab(home_url.clone(), "New Tab".to_string());
@@ -1417,6 +1543,82 @@ fn main() -> wry::Result<()> {
                             download_manager.finish(id, "cancelled");
                             sync_downloads(&toolbar, &downloads_popup, &download_manager);
                         }
+                    }
+                    Some("permission_decision") => {
+                        if let (Some(id), Some(action)) = (
+                            value.get("id").and_then(Value::as_u64),
+                            value.get("decision").and_then(Value::as_str),
+                        ) {
+                            let decision = match action {
+                                "allow" => Some(PermissionDecision::Allow),
+                                "block" | "dismiss" => Some(PermissionDecision::Block),
+                                _ => None,
+                            };
+                            if let Some(decision) = decision {
+                                let is_current = manager
+                                    .active_tab()
+                                    .map(|t| t.id)
+                                    .and_then(|tab_id| permission_broker.front_for_tab(tab_id))
+                                    .is_some_and(|prompt| prompt.id == id);
+                                if is_current
+                                    && let Some(resolved) = permission_broker.resolve(id, decision)
+                                {
+                                    let remember = match action {
+                                        "allow" => Some(PermissionDecision::Allow),
+                                        "block" => Some(PermissionDecision::Block),
+                                        _ => None,
+                                    };
+                                    if let Some(remember) = remember {
+                                        storage.set_permission(
+                                            &resolved.origin,
+                                            resolved.kind,
+                                            remember,
+                                            !incognito,
+                                        );
+                                        permission_broker.resolve_matching(
+                                            &resolved.origin,
+                                            resolved.kind,
+                                            remember,
+                                        );
+                                        push_settings_data(
+                                            &manager,
+                                            &storage,
+                                            &gshield,
+                                            &settings_url,
+                                        );
+                                    }
+                                    refresh_permission_prompt!();
+                                }
+                            }
+                        }
+                    }
+                    Some("request_permission_prompt") => {
+                        let payload = manager
+                            .active_tab()
+                            .map(|t| t.id)
+                            .and_then(|tab_id| permission_broker.front_for_tab(tab_id))
+                            .map(|info| info.to_json(incognito))
+                            .unwrap_or(Value::Null);
+                        if let Ok(encoded) = serde_json::to_string(&payload) {
+                            let _ = permission_popup.evaluate_script(&format!(
+                                "window.__gbrowseSetPermissionPrompt && window.__gbrowseSetPermissionPrompt({encoded});"
+                            ));
+                        }
+                    }
+                    Some("remove_permission") => {
+                        if let (Some(origin), Some(kind)) = (
+                            value.get("origin").and_then(Value::as_str),
+                            value.get("kind").and_then(Value::as_str),
+                        ) && origin.len() <= 512
+                            && kind.len() <= 64
+                        {
+                            storage.remove_permission(origin, kind, !incognito);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("clear_permissions") => {
+                        storage.clear_permissions(!incognito);
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
                     }
                     Some("toggle_mute") => {
                         if let Some(id) = value.get("id").and_then(Value::as_u64)
@@ -1657,6 +1859,7 @@ fn main() -> wry::Result<()> {
                                 current_toolbar_height,
                                 gshield_popup_open,
                                 downloads_popup_open,
+                                permission_popup_open,
                             );
                         }
                     }
@@ -1667,6 +1870,7 @@ fn main() -> wry::Result<()> {
                         window.set_maximized(!window.is_maximized());
                     }
                     Some("win_close") => {
+                        permission_broker.deny_all();
                         if !incognito {
                             storage.save_session(&manager.saved_tabs(), manager.active_index);
                         }
@@ -1690,6 +1894,13 @@ fn main() -> wry::Result<()> {
                 if picker_active == Some(tab_id) {
                     picker_active = None;
                 }
+                let navigated = manager
+                    .find_index_by_id(tab_id)
+                    .and_then(|idx| manager.tabs.get(idx))
+                    .is_some_and(|tab| tab.url != url);
+                if navigated {
+                    permission_broker.deny_tab(tab_id);
+                }
                 let is_active = apply_tab_url(
                     &mut manager,
                     &mut storage,
@@ -1701,6 +1912,9 @@ fn main() -> wry::Result<()> {
                 );
                 if is_active {
                     sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                }
+                if navigated {
+                    refresh_permission_prompt!();
                 }
             }
 
@@ -2015,6 +2229,9 @@ fn main() -> wry::Result<()> {
                             "window.__gbrowseFullscreenUi && window.__gbrowseFullscreenUi(true);",
                         );
                     }
+                    if permission_popup_open {
+                        tabs::bring_to_front(&permission_popup);
+                    }
                 } else {
                     if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
                         let _ = wv.evaluate_script(
@@ -2027,6 +2244,11 @@ fn main() -> wry::Result<()> {
                     let _ = toolbar.set_bounds(toolbar_rect(sz.width, current_toolbar_height));
                     manager.resize_active(sz.width, sz.height, current_toolbar_height);
                     tabs::bring_to_front(&toolbar);
+                    if permission_popup_open {
+                        let _ = permission_popup
+                            .set_bounds(permission_popup_rect(sz.width, current_toolbar_height));
+                        tabs::bring_to_front(&permission_popup);
+                    }
                 }
             }
 

@@ -3,13 +3,15 @@ import { postIpc, type OutboundMessage } from "./ipc";
 
 export interface PopupShellOptions {
   /** IPC message posted when the popup asks the host to close it (Escape key or window blur). */
-  closeMessage: OutboundMessage;
+  closeMessage: OutboundMessage | (() => OutboundMessage);
   /**
    * Expose window.__gbrowseSetIncognito, which flips the incognito dataset
    * flag on documentElement. The downloads and G-Shield popups do this; the
    * island popup does not.
    */
   registerIncognito?: boolean;
+  /** Whether losing focus should send the close message (default true). */
+  closeOnBlur?: boolean;
 }
 
 /**
@@ -18,14 +20,21 @@ export interface PopupShellOptions {
  * window.__gbrowseSetIncognito hook. Call once from a popup root component.
  */
 export function createPopupShell(options: PopupShellOptions): void {
-  const close = () => postIpc(options.closeMessage);
+  const close = () => {
+    const message =
+      typeof options.closeMessage === "function" ? options.closeMessage() : options.closeMessage;
+    postIpc(message);
+  };
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape") close();
+  };
+  const onBlur = () => {
+    if (options.closeOnBlur !== false) close();
   };
 
   onMount(() => {
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("blur", close);
+    window.addEventListener("blur", onBlur);
     if (options.registerIncognito) {
       window.__gbrowseSetIncognito = (on) => {
         if (on) document.documentElement.dataset.incognito = "true";
@@ -36,6 +45,6 @@ export function createPopupShell(options: PopupShellOptions): void {
 
   onCleanup(() => {
     window.removeEventListener("keydown", onKeyDown);
-    window.removeEventListener("blur", close);
+    window.removeEventListener("blur", onBlur);
   });
 }

@@ -9,8 +9,9 @@
     "build:gshield": "vite build --mode gshield",
     "build:downloads": "vite build --mode downloads",
     "build:settings": "vite build --mode settings",
+    "build:permission": "vite build --mode permission",
     "build:island": "vite build --mode island",
-    "build": "bun run build:toolbar && bun run build:home && bun run build:gshield && bun run build:downloads && bun run build:settings && bun run build:island",
+    "build": "bun run build:toolbar && bun run build:home && bun run build:gshield && bun run build:downloads && bun run build:settings && bun run build:permission && bun run build:island",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

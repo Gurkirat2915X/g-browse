@@ -2,10 +2,16 @@ use std::cmp::Reverse;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+use crate::permissions::{
+    PermissionDecision, PermissionMap, host_from_origin, info_for_kind, load_permissions,
+    permissions_to_json,
+};
 
 pub const HOME_SENTINEL: &str = "g-browse://home";
 pub const SETTINGS_SENTINEL: &str = "g-browse://settings";
@@ -139,17 +145,25 @@ pub struct Storage {
     dir: PathBuf,
     pub history: Vec<HistoryEntry>,
     pub bookmarks: Vec<Bookmark>,
+    permissions: Arc<Mutex<PermissionMap>>,
+    persist_permissions: bool,
     writer_tx: Option<Sender<(PathBuf, Value)>>,
     writer_handle: Option<JoinHandle<()>>,
 }
 
 impl Storage {
-    pub fn load() -> Self {
+    pub fn load(incognito: bool) -> Self {
         let dir = app_data_dir();
         let _ = fs::create_dir_all(&dir);
 
         let history = load_history(&dir.join("history.json"));
         let bookmarks = load_bookmarks(&dir.join("bookmarks.json"));
+        // Incognito windows never read or write remembered permissions.
+        let stored_permissions = if incognito {
+            PermissionMap::new()
+        } else {
+            load_permissions(&dir.join("permissions.json"))
+        };
 
         let (tx, rx) = mpsc::channel::<(PathBuf, Value)>();
         let writer_handle = thread::Builder::new()
@@ -165,9 +179,110 @@ impl Storage {
             dir,
             history,
             bookmarks,
+            permissions: Arc::new(Mutex::new(stored_permissions)),
+            persist_permissions: !incognito,
             writer_tx: Some(tx),
             writer_handle,
         }
+    }
+
+    pub fn permission_handle(&self) -> Arc<Mutex<PermissionMap>> {
+        Arc::clone(&self.permissions)
+    }
+
+    #[cfg(test)]
+    pub fn permission_decision(&self, origin: &str, kind: &str) -> Option<PermissionDecision> {
+        self.permissions
+            .lock()
+            .ok()
+            .and_then(|map| crate::permissions::lookup_decision(&map, origin, kind))
+    }
+
+    pub fn set_permission(
+        &self,
+        origin: &str,
+        kind: &str,
+        decision: PermissionDecision,
+        persist: bool,
+    ) {
+        if origin.is_empty() || kind.is_empty() {
+            return;
+        }
+        let mut payload = None;
+        if let Ok(mut map) = self.permissions.lock() {
+            map.entry(origin.to_string())
+                .or_default()
+                .insert(kind.to_string(), decision.as_str().to_string());
+            if persist && self.persist_permissions {
+                payload = Some(permissions_to_json(&map));
+            }
+        }
+        if let Some(payload) = payload {
+            self.write_async("permissions.json", payload);
+        }
+    }
+
+    pub fn remove_permission(&self, origin: &str, kind: &str, persist: bool) -> bool {
+        let mut changed = false;
+        let mut payload = None;
+        if let Ok(mut map) = self.permissions.lock() {
+            if let Some(kinds) = map.get_mut(origin)
+                && kinds.remove(kind).is_some()
+            {
+                changed = true;
+                if kinds.is_empty() {
+                    map.remove(origin);
+                }
+            }
+            if changed && persist && self.persist_permissions {
+                payload = Some(permissions_to_json(&map));
+            }
+        }
+        if let Some(payload) = payload {
+            self.write_async("permissions.json", payload);
+        }
+        changed
+    }
+
+    pub fn clear_permissions(&self, persist: bool) -> bool {
+        let mut changed = false;
+        let mut payload = None;
+        if let Ok(mut map) = self.permissions.lock()
+            && !map.is_empty()
+        {
+            map.clear();
+            changed = true;
+            if persist && self.persist_permissions {
+                payload = Some(permissions_to_json(&map));
+            }
+        }
+        if let Some(payload) = payload {
+            self.write_async("permissions.json", payload);
+        }
+        changed
+    }
+
+    pub fn permissions_json(&self) -> Value {
+        let entries = if let Ok(map) = self.permissions.lock() {
+            let mut out = Vec::new();
+            for (origin, kinds) in map.iter() {
+                let host = host_from_origin(origin);
+                for (kind, decision) in kinds {
+                    let info = info_for_kind(kind);
+                    out.push(json!({
+                        "origin": origin,
+                        "host": host,
+                        "kind": kind,
+                        "label": info.label,
+                        "decision": decision,
+                    }));
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        Value::Array(entries)
     }
 
     fn write_async(&self, filename: &str, value: Value) {
@@ -525,6 +640,8 @@ mod tests {
             dir,
             history,
             bookmarks,
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: false,
             writer_tx: None,
             writer_handle: None,
         }
@@ -609,5 +726,64 @@ mod tests {
             s.record_visit(&format!("https://example.com/{i}"), "t");
         }
         assert_eq!(s.history.len(), MAX_HISTORY_ITEMS);
+    }
+
+    #[test]
+    fn permissions_remember_remove_and_clear_in_memory() {
+        let s = storage_with(vec![], vec![]);
+        assert_eq!(
+            s.permission_decision("https://example.com", "notifications"),
+            None
+        );
+        s.set_permission(
+            "https://example.com",
+            "notifications",
+            PermissionDecision::Allow,
+            true,
+        );
+        s.set_permission(
+            "https://example.com",
+            "camera",
+            PermissionDecision::Block,
+            true,
+        );
+        assert_eq!(
+            s.permission_decision("https://example.com", "notifications"),
+            Some(PermissionDecision::Allow)
+        );
+        assert_eq!(
+            s.permission_decision("https://example.com", "camera"),
+            Some(PermissionDecision::Block)
+        );
+        let json = s.permissions_json();
+        assert_eq!(json.as_array().map(|a| a.len()), Some(2));
+        assert!(s.remove_permission("https://example.com", "camera", true));
+        assert!(!s.remove_permission("https://example.com", "camera", true));
+        assert_eq!(s.permission_decision("https://example.com", "camera"), None);
+        assert!(s.clear_permissions(true));
+        assert_eq!(s.permissions_json().as_array().map(|a| a.len()), Some(0));
+        // persist_permissions=false must never touch disk even if asked to.
+        let dir = std::env::temp_dir().join("g-browse-storage-incognito-test");
+        let _ = fs::create_dir_all(&dir);
+        let s2 = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: false,
+            writer_tx: None,
+            writer_handle: None,
+        };
+        s2.set_permission(
+            "https://example.com",
+            "microphone",
+            PermissionDecision::Allow,
+            true,
+        );
+        assert!(!dir.join("permissions.json").exists());
+        assert_eq!(
+            s2.permission_decision("https://example.com", "microphone"),
+            Some(PermissionDecision::Allow)
+        );
     }
 }

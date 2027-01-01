@@ -43,6 +43,7 @@ Download the latest release from the [Releases page](https://github.com/Gurkirat
 - **Frameless modern UI** — custom tab strip, integrated window controls, automatic OS Light / Dark theme, and a matching boot splash screen.
 - **Smooth multi-tab browsing** — lazy session restore, drag-to-reorder tabs, middle-click to close, tab favicons, click-to-mute speaker icon, hover link previews, and automatic hibernation for silent inactive tabs after 30 minutes.
 - **G-Shield** (<img src="assets/g-shield.svg" alt="G-Shield" width="14" height="14" /> built-in) — ad, tracker & annoyances blocker powered by the `adblock` engine (EasyList syntax): EasyList + EasyPrivacy subscriptions with auto-update, cosmetic filtering, uBlock scriptlet support, `$redirect` stubs, `$removeparam` URL cleaning, element picker, blocked-request log, custom rules editor, per-site allowlist, live layer toggles, and a full settings control center.
+- **Site permission prompts** — per-site prompts for camera, microphone, location, notifications, clipboard, and other browser capabilities, with remembered Allow/Block choices (X or Esc denies once), a Settings → Permissions manager to revoke or clear entries, and session-only permissions in Incognito. Decisions are stored in `%LOCALAPPDATA%\g-browse\permissions.json`.
 - **What's New** — update changelog rendered from GitHub Releases (Markdown) in Settings, opened automatically after an update.
 - **Profile-aware data layout** — G-Shield keeps its settings, lists and rules under `%LOCALAPPDATA%\g-browse\g-shield` (migrating legacy `g-block` data automatically).
 - **Live Media Controls (Dynamic Island)** — compact toolbar pill that appears only while audio is playing, expands to show artwork and playback controls, drives real-time frequency-band bars via Windows WASAPI loopback FFT, and integrates with the native Windows Now Playing overlay.
@@ -126,7 +127,8 @@ g-browse/
 ├── src/
 │   ├── main.rs             # Window, layout, IPC bridge, shortcuts, popups
 │   ├── tabs.rs             # Multi-tab manager, lazy load, hibernation, SPA URL sync
-│   ├── storage.rs          # Background disk writer for session, history & bookmarks
+│   ├── storage.rs          # Background disk writer for session, history, bookmarks & permissions
+│   ├── permissions.rs      # Site permission model, WebView2 request interception & permission queue
 │   ├── gshield/            # G-Shield engine (mod, engine, lists, log, resources, inject, rules, windows)
 │   ├── whats_new.rs        # GitHub release notes cache for the What's New page
 │   ├── audio_meter.rs      # Real-time WASAPI loopback + radix-2 FFT band analyzer
@@ -135,7 +137,7 @@ g-browse/
 │   └── updater.rs          # GitHub Releases updater with SHA-256 verification
 └── ui/                     # SolidJS + TypeScript + Vite + Tailwind CSS v4
     ├── src/
-    │   ├── components/     # TabStrip, NavBar, GShieldMenu, GShieldSettings, WhatsNewPage, DynamicIsland*, DownloadsMenu, FindBar, Suggestions
+    │   ├── components/     # TabStrip, NavBar, GShieldMenu, GShieldSettings, PermissionPrompt, PermissionsSettings, WhatsNewPage, DynamicIsland*, DownloadsMenu, FindBar, Suggestions
     │   ├── styles/         # Tailwind v4 theme tokens, What's New Markdown styles & keyframes
     │   ├── ipc.ts          # Typed Rust ↔ UI bridge
     │   ├── ToolbarApp.tsx

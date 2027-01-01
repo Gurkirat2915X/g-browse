@@ -8,6 +8,7 @@ import {
   Download,
   FolderOpen,
   History,
+  Lock,
   RefreshCw,
   Search,
   Settings,
@@ -17,6 +18,7 @@ import {
 } from "lucide-solid";
 import { GShieldSettings } from "./components/GShieldSettings";
 import { Logo } from "./components/Logo";
+import { PermissionsSettings } from "./components/PermissionsSettings";
 import { WhatsNewPage } from "./components/WhatsNewPage";
 import {
   postIpc,
@@ -28,7 +30,7 @@ import {
   type WhatsNewState,
 } from "./ipc";
 
-type Section = "settings" | "gshield" | "history" | "bookmarks" | "whatsnew";
+type Section = "settings" | "gshield" | "permissions" | "history" | "bookmarks" | "whatsnew";
 const PAGE_SIZE = 20;
 const FALLBACK_VERSION = "0.2.0";
 
@@ -235,6 +237,7 @@ export function SettingsApp() {
     gshield_enabled: true,
     history: [],
     bookmarks: [],
+    permissions: [],
     gshield_rules: 0,
     downloads_dir: "",
   });
@@ -325,6 +328,10 @@ export function SettingsApp() {
         <button type="button" class={navBtnClass(section() === "gshield")} onClick={() => setSection("gshield")}>
           <Shield size={15} stroke-width={2} />
           G-Shield
+        </button>
+        <button type="button" class={navBtnClass(section() === "permissions")} onClick={() => setSection("permissions")}>
+          <Lock size={15} stroke-width={2} />
+          Permissions
         </button>
         <button type="button" class={navBtnClass(section() === "history")} onClick={() => setSection("history")}>
           <History size={15} stroke-width={2} />
@@ -444,6 +451,25 @@ export function SettingsApp() {
 
         <Show when={section() === "gshield"}>
           <GShieldSettings state={gshieldState} />
+        </Show>
+
+        <Show when={section() === "permissions"}>
+          <PermissionsSettings
+            entries={data().permissions ?? []}
+            onRemove={(origin, kind) => {
+              setData((prev) => ({
+                ...prev,
+                permissions: (prev.permissions ?? []).filter(
+                  (entry) => !(entry.origin === origin && entry.kind === kind)
+                ),
+              }));
+              postIpc({ type: "remove_permission", origin, kind });
+            }}
+            onClear={() => {
+              setData((prev) => ({ ...prev, permissions: [] }));
+              postIpc({ type: "clear_permissions" });
+            }}
+          />
         </Show>
 
         <Show when={section() === "whatsnew"}>

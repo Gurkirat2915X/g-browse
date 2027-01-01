@@ -69,11 +69,31 @@ export interface BookmarkItem {
   created_at: number;
 }
 
+export interface PermissionEntry {
+  origin: string;
+  host: string;
+  kind: string;
+  label: string;
+  decision: "allow" | "block";
+}
+
+export interface PermissionPromptData {
+  id: number;
+  origin: string;
+  host: string;
+  kind: string;
+  label: string;
+  action: string;
+  note: string;
+  incognito: boolean;
+}
+
 export interface SettingsData {
   version?: string;
   gshield_enabled?: boolean;
   history: HistoryItem[];
   bookmarks: BookmarkItem[];
+  permissions: PermissionEntry[];
   gshield_rules: number;
   downloads_dir: string;
 }
@@ -195,6 +215,10 @@ export type OutboundMessage =
   | { type: "clear_history" }
   | { type: "remove_history"; url: string }
   | { type: "remove_bookmark"; url: string }
+  | { type: "remove_permission"; origin: string; kind: string }
+  | { type: "clear_permissions" }
+  | { type: "permission_decision"; id: number; decision: "allow" | "block" | "dismiss" }
+  | { type: "request_permission_prompt" }
   | { type: "request_settings_data" }
   | { type: "request_toolbar_state" }
   | { type: "check_updates" }
@@ -240,6 +264,7 @@ declare global {
     __gbrowseSetIncognito?: (incognito: boolean) => void;
     __gbrowseInitialIncognito?: boolean;
     __gbrowseSetSettingsData?: (data: SettingsData) => void;
+    __gbrowseSetPermissionPrompt?: (data: PermissionPromptData | null) => void;
     __gbrowseSetGShieldState?: (state: GShieldState) => void;
     __gbrowseSetWhatsNew?: (state: WhatsNewState) => void;
     __gshieldSetLog?: (entries: GShieldLogEntry[]) => void;

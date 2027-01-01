@@ -13,9 +13,11 @@ export default defineConfig(({ mode }) => {
           ? "downloads.html"
           : mode === "settings"
             ? "settings.html"
-            : mode === "island"
-              ? "island.html"
-              : "toolbar.html";
+            : mode === "permission"
+              ? "permission.html"
+              : mode === "island"
+                ? "island.html"
+                : "toolbar.html";
 
   return {
     plugins: [tailwindcss(), solid(), viteSingleFile()],

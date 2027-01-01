@@ -9,6 +9,7 @@ use tao::window::Window;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::gshield::{GShieldEngine, extract_host};
+use crate::permissions::{PermissionBroker, PermissionMap};
 use crate::storage::SavedTab;
 use crate::{UserEvent, content_rect};
 
@@ -797,6 +798,8 @@ impl TabManager {
         gshield: &GShieldEngine,
         last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
         download_ops: &crate::downloads::DownloadOps,
+        permission_store: &Arc<Mutex<PermissionMap>>,
+        permission_broker: &PermissionBroker,
         incognito: bool,
         bounds: Rect,
     ) -> wry::Result<()> {
@@ -957,6 +960,8 @@ impl TabManager {
                         | Some("clear_history")
                         | Some("remove_history")
                         | Some("remove_bookmark")
+                        | Some("remove_permission")
+                        | Some("clear_permissions")
                         | Some("check_updates")
                         | Some("restart_to_update")
                         | Some("toggle_gshield_global")
@@ -1054,9 +1059,23 @@ impl TabManager {
                 download_ops.clone(),
                 proxy.clone(),
             );
+            crate::permissions::attach_permission_handler(
+                &webview,
+                tab_id,
+                tab.shared_url.clone(),
+                permission_store.clone(),
+                permission_broker.queue(),
+                proxy.clone(),
+            );
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = (gshield, last_download_dir, download_ops);
+        let _ = (
+            gshield,
+            last_download_dir,
+            download_ops,
+            permission_store,
+            permission_broker,
+        );
 
         if tab.is_muted {
             set_webview_muted(&webview, true);
@@ -1078,6 +1097,8 @@ impl TabManager {
         gshield: &GShieldEngine,
         last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
         download_ops: &crate::downloads::DownloadOps,
+        permission_store: &Arc<Mutex<PermissionMap>>,
+        permission_broker: &PermissionBroker,
         incognito: bool,
         bounds: Rect,
     ) -> wry::Result<()> {
@@ -1094,6 +1115,8 @@ impl TabManager {
             gshield,
             last_download_dir,
             download_ops,
+            permission_store,
+            permission_broker,
             incognito,
             bounds,
         )?;
