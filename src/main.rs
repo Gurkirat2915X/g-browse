@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod gshield;
 mod audio_meter;
 mod downloads;
+mod gshield;
 mod media;
 mod storage;
 mod tabs;
@@ -21,9 +21,9 @@ use tao::{
 };
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
-use gshield::GShieldEngine;
 use audio_meter::{AudioMeter, BAND_COUNT};
 use downloads::{DownloadManager, DownloadOps, reveal_in_explorer};
+use gshield::GShieldEngine;
 use media::{MediaCommand, MediaController};
 use storage::{
     HOME_SENTINEL, SETTINGS_SENTINEL, Storage, downloads_dir, home_page_url, is_home_url,
@@ -98,6 +98,23 @@ pub enum UserEvent {
     },
     GShieldBlocked {
         tab_id: u64,
+    },
+    GShieldChanged,
+    GShieldNavigate {
+        tab_id: u64,
+        url: String,
+    },
+    GShieldCosmeticReady {
+        tab_id: u64,
+    },
+    GShieldGenericClasses {
+        tab_id: u64,
+        classes: Vec<String>,
+        ids: Vec<String>,
+    },
+    GShieldPickerPick {
+        tab_id: u64,
+        selector: String,
     },
     OpenInNewTab(String),
     DownloadStarted {
@@ -259,11 +276,19 @@ fn push_settings_data(
     // would hand a malicious site the user's entire browsing data.
     let script =
         format!("window.__gbrowseSetSettingsData && window.__gbrowseSetSettingsData({encoded});");
+    let gshield_script = serde_json::to_string(&gshield.state_json())
+        .ok()
+        .map(|state| {
+            format!("window.__gbrowseSetGShieldState && window.__gbrowseSetGShieldState({state});")
+        });
     for tab in &manager.tabs {
         if is_settings_url(&tab.url, settings_file_url)
             && let Some(wv) = &tab.webview
         {
             let _ = wv.evaluate_script(&script);
+            if let Some(state_script) = &gshield_script {
+                let _ = wv.evaluate_script(state_script);
+            }
         }
     }
 }
@@ -273,9 +298,17 @@ fn push_settings_data(
 /// they only see the state baked in at webview creation time.
 fn push_gshield_state_to_tabs(manager: &TabManager, gshield: &GShieldEngine) {
     #[cfg(target_os = "windows")]
-    for tab in &manager.tabs {
-        if let Some(wv) = &tab.webview {
-            gshield::windows::push_tab_state(wv, gshield.is_site_enabled(&tab.url));
+    {
+        let features = gshield.features();
+        for tab in &manager.tabs {
+            if let Some(wv) = &tab.webview {
+                gshield::windows::push_tab_state(
+                    wv,
+                    gshield.is_site_enabled(&tab.url),
+                    features.cosmetic,
+                    features.scriptlets,
+                );
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -364,6 +397,7 @@ fn main() -> wry::Result<()> {
         .build_as_child(&window)?;
     let _ = gshield_popup.set_visible(false);
     let mut gshield_popup_open = false;
+    let mut picker_active: Option<u64> = None;
 
     // Floating Downloads popup overlay (all active downloads + last 3 completed)
     let dl_popup_proxy = proxy.clone();
@@ -469,7 +503,7 @@ fn main() -> wry::Result<()> {
     let settings_url = settings_page_url();
 
     // Initialize G-Shield (3-layer ad & tracker blocker)
-    let gshield = GShieldEngine::load();
+    let gshield = GShieldEngine::load(incognito, proxy.clone());
 
     // Load session, history & bookmarks (debounced saves for smooth browsing; skipped in Incognito)
     let mut storage = Storage::load();
@@ -745,7 +779,7 @@ fn main() -> wry::Result<()> {
                 sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
             }
             "open_filters" => {
-                let path = gshield::gshield_dir().join("filters.txt");
+                let path = gshield::custom_rules_path();
                 #[cfg(target_os = "windows")]
                 {
                     let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
@@ -1225,6 +1259,127 @@ fn main() -> wry::Result<()> {
                             );
                         }
                     }
+                    Some("gshield_set_feature") => {
+                        if let (Some(name), Some(enabled)) = (
+                            value.get("name").and_then(Value::as_str),
+                            value.get("enabled").and_then(Value::as_bool),
+                        ) && gshield.set_feature(name, enabled)
+                        {
+                            push_gshield_state_to_tabs(&manager, &gshield);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                            sync_toolbar(
+                                &toolbar,
+                                &gshield_popup,
+                                &manager,
+                                &storage,
+                                &gshield,
+                                &home_url,
+                                &settings_url,
+                            );
+                        }
+                    }
+                    Some("gshield_add_allowlist") => {
+                        if let Some(host) = value.get("host").and_then(Value::as_str) {
+                            let _ = gshield.add_allowlist(host);
+                            push_gshield_state_to_tabs(&manager, &gshield);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_remove_allowlist") => {
+                        if let Some(host) = value.get("host").and_then(Value::as_str) {
+                            let _ = gshield.remove_allowlist(host);
+                            push_gshield_state_to_tabs(&manager, &gshield);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_set_list_enabled") => {
+                        if let (Some(id), Some(enabled)) = (
+                            value.get("id").and_then(Value::as_str),
+                            value.get("enabled").and_then(Value::as_bool),
+                        ) {
+                            let _ = gshield.set_list_enabled(id, enabled);
+                            push_gshield_state_to_tabs(&manager, &gshield);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_add_subscription") => {
+                        let url = value.get("url").and_then(Value::as_str).unwrap_or("");
+                        let title = value.get("title").and_then(Value::as_str).unwrap_or("");
+                        let _ = gshield.add_subscription(title, url);
+                        push_gshield_state_to_tabs(&manager, &gshield);
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                    }
+                    Some("gshield_remove_subscription") => {
+                        if let Some(id) = value.get("id").and_then(Value::as_str) {
+                            let _ = gshield.remove_subscription(id);
+                            push_gshield_state_to_tabs(&manager, &gshield);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_update_lists") => {
+                        gshield.update_lists_now();
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                    }
+                    Some("gshield_set_auto_update") => {
+                        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+                            gshield.set_lists_auto_update(enabled);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_set_update_interval") => {
+                        if let Some(hours) = value.get("hours").and_then(Value::as_u64) {
+                            gshield.set_update_interval_hours(hours);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_save_custom_rules") => {
+                        if let Some(text) = value.get("text").and_then(Value::as_str) {
+                            let _ = gshield.save_custom_rules(text);
+                            push_gshield_state_to_tabs(&manager, &gshield);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_remove_site_rule") => {
+                        if let (Some(host), Some(selector)) = (
+                            value.get("host").and_then(Value::as_str),
+                            value.get("selector").and_then(Value::as_str),
+                        ) {
+                            let _ = gshield.remove_site_rule(host, selector);
+                            push_gshield_state_to_tabs(&manager, &gshield);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
+                    }
+                    Some("gshield_clear_log") => {
+                        gshield.clear_log();
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                    }
+                    Some("gshield_request_log") => {
+                        let log = gshield.recent_log_json(200);
+                        if let Ok(encoded) = serde_json::to_string(&log) {
+                            let _ = gshield_popup.evaluate_script(&format!(
+                                "window.__gshieldSetLog && window.__gshieldSetLog({encoded});"
+                            ));
+                        }
+                    }
+                    Some("gshield_pick_element") => {
+                        if let Some(tab) = manager.active_tab()
+                            && !is_home_url(&tab.url, &home_url)
+                            && !is_settings_url(&tab.url, &settings_url)
+                            && let Some(wv) = &tab.webview
+                        {
+                            let _ = wv.evaluate_script(gshield::PICKER_JS);
+                            picker_active = Some(tab.id);
+                        }
+                        gshield_popup_open = false;
+                        let _ = gshield_popup.set_visible(false);
+                    }
+                    Some("open_external_url") => {
+                        if let Some(url) = value.get("url").and_then(Value::as_str)
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            let _ = proxy.send_event(UserEvent::OpenInNewTab(url.to_string()));
+                        }
+                    }
                     Some("request_settings_data") => {
                         push_settings_data(&manager, &storage, &gshield, &settings_url);
                         if let Some(tag) = &staged_update_tag
@@ -1305,6 +1460,9 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::TabUrlChanged { tab_id, url }) => {
                 if url == "about:blank" || url.starts_with("data:") {
                     return;
+                }
+                if picker_active == Some(tab_id) {
+                    picker_active = None;
                 }
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     let is_active = idx == manager.active_index;
@@ -1674,6 +1832,103 @@ fn main() -> wry::Result<()> {
                         let _ = toolbar.evaluate_script(&script);
                         if gshield_popup_open {
                             let _ = gshield_popup.evaluate_script(&script);
+                        }
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::GShieldChanged) => {
+                push_gshield_state_to_tabs(&manager, &gshield);
+                push_settings_data(&manager, &storage, &gshield, &settings_url);
+                sync_toolbar(
+                    &toolbar,
+                    &gshield_popup,
+                    &manager,
+                    &storage,
+                    &gshield,
+                    &home_url,
+                    &settings_url,
+                );
+            }
+
+            Event::UserEvent(UserEvent::GShieldNavigate { tab_id, url }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id)
+                    && let Some(tab) = manager.tabs.get(idx)
+                    && let Some(wv) = &tab.webview
+                {
+                    let _ = wv.load_url(&url);
+                }
+            }
+
+            Event::UserEvent(UserEvent::GShieldCosmeticReady { tab_id }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id)
+                    && let Some(tab) = manager.tabs.get(idx)
+                    && let Some(wv) = &tab.webview
+                {
+                    let page_url = tab
+                        .shared_url
+                        .lock()
+                        .map(|u| u.clone())
+                        .unwrap_or_else(|_| tab.url.clone());
+                    let payload = gshield.cosmetic_payload(&page_url);
+                    if let Ok(selectors_json) = serde_json::to_string(&payload.selectors) {
+                        let mut script = format!(
+                            "window.__gshieldPayload && window.__gshieldPayload({{selectors:{selectors_json}}});"
+                        );
+                        if !payload.scriptlets.trim().is_empty() {
+                            script.push_str(
+                                "\nif (window.__gshieldEnabled !== false && window.__gshieldScriptlets !== false && !window.__gshieldPayloadRan) { window.__gshieldPayloadRan = true; try {\n",
+                            );
+                            script.push_str(&payload.scriptlets);
+                            script.push_str("\n} catch (e) {} }");
+                        }
+                        let _ = wv.evaluate_script(&script);
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::GShieldGenericClasses { tab_id, classes, ids }) => {
+                if let Some(idx) = manager.find_index_by_id(tab_id)
+                    && let Some(tab) = manager.tabs.get(idx)
+                    && let Some(wv) = &tab.webview
+                {
+                    let page_url = tab
+                        .shared_url
+                        .lock()
+                        .map(|u| u.clone())
+                        .unwrap_or_else(|_| tab.url.clone());
+                    let selectors = gshield.generic_selectors(&page_url, &classes, &ids);
+                    if !selectors.is_empty()
+                        && let Ok(encoded) = serde_json::to_string(&selectors)
+                    {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__gshieldAddSelectors && window.__gshieldAddSelectors({encoded});"
+                        ));
+                    }
+                }
+            }
+
+            Event::UserEvent(UserEvent::GShieldPickerPick { tab_id, selector }) => {
+                if picker_active == Some(tab_id) {
+                    picker_active = None;
+                    if let Some(idx) = manager.find_index_by_id(tab_id) {
+                        let host = manager
+                            .tabs
+                            .get(idx)
+                            .map(|t| gshield::extract_host(&t.url).unwrap_or_default())
+                            .unwrap_or_default();
+                        if !host.is_empty()
+                            && let Ok(rule) = gshield.add_site_rule(&host, &selector)
+                        {
+                            if let Some(wv) =
+                                manager.tabs.get(idx).and_then(|t| t.webview.as_ref())
+                                && let Ok(sel_json) = serde_json::to_string(&rule.selector)
+                            {
+                                let _ = wv.evaluate_script(&format!(
+                                    "window.__gshieldAddSelectors && window.__gshieldAddSelectors([{sel_json}]);"
+                                ));
+                            }
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
                         }
                     }
                 }

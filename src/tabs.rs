@@ -589,6 +589,21 @@ fn attach_audio_listener(
 /// toggle_gshield, open_filters, open_settings, open_downloads_folder,
 /// check_updates, restart_to_update, toggle_gshield_global) so web content
 /// can only drive navigation, tabs, zoom, and fullscreen.
+/// Extracts a bounded list of short strings from a JSON object field.
+fn string_array(val: &Value, key: &str, max_items: usize, max_len: usize) -> Vec<String> {
+    val.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= max_len)
+                .take(max_items)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn is_page_shortcut(cmd: &str) -> bool {
     const ALLOWED: &[&str] = &[
         "new_tab",
@@ -745,6 +760,9 @@ impl TabManager {
         let load_proxy = proxy.clone();
         let new_tab_proxy = proxy.clone();
         let ipc_proxy = proxy.clone();
+        let nav_shared_url = tab.shared_url.clone();
+        let init_enabled = gshield.is_site_enabled(&initial_url);
+        let init_features = gshield.features();
 
         let builder =
             with_system_theme(WebViewBuilder::new_with_web_context(web_context), incognito);
@@ -764,15 +782,51 @@ impl TabManager {
         } else {
             builder.with_url(&initial_url)
         };
-        let webview = builder
+        let builder = builder
             .with_bounds(bounds)
-            .with_initialization_script(SHORTCUT_SCRIPT)
+            .with_initialization_script(SHORTCUT_SCRIPT);
+        // Document-start G-Shield script (bootstrap + built-in shield) must be
+        // registered through the builder so it is active for the FIRST page.
+        #[cfg(target_os = "windows")]
+        let builder = builder.with_initialization_script(crate::gshield::windows::tab_init_script(
+            init_enabled,
+            init_features.cosmetic,
+            init_features.scriptlets,
+        ));
+        let _ = &init_features;
+        let webview = builder
             .with_ipc_handler(move |req| {
                 // Only forward whitelisted shortcut, click-away, & media metadata messages.
                 if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
                     match val.get("type").and_then(Value::as_str) {
                         Some("page_click") => {
                             let _ = ipc_proxy.send_event(UserEvent::ClosePopups);
+                        }
+                        Some("gshield_cosmetic_ready") => {
+                            let _ =
+                                ipc_proxy.send_event(UserEvent::GShieldCosmeticReady { tab_id });
+                        }
+                        Some("gshield_generic_classes") => {
+                            let classes = string_array(&val, "classes", 1500, 200);
+                            let ids = string_array(&val, "ids", 1500, 200);
+                            if !classes.is_empty() || !ids.is_empty() {
+                                let _ = ipc_proxy.send_event(UserEvent::GShieldGenericClasses {
+                                    tab_id,
+                                    classes,
+                                    ids,
+                                });
+                            }
+                        }
+                        Some("gshield_picker_pick") => {
+                            if let Some(selector) = val.get("selector").and_then(Value::as_str)
+                                && !selector.is_empty()
+                                && selector.len() <= 300
+                            {
+                                let _ = ipc_proxy.send_event(UserEvent::GShieldPickerPick {
+                                    tab_id,
+                                    selector: selector.to_string(),
+                                });
+                            }
                         }
                         Some("url_change") => {
                             if let Some(url) = val.get("url").and_then(Value::as_str)
@@ -808,6 +862,19 @@ impl TabManager {
                         | Some("check_updates")
                         | Some("restart_to_update")
                         | Some("toggle_gshield_global")
+                        | Some("gshield_set_feature")
+                        | Some("gshield_add_allowlist")
+                        | Some("gshield_remove_allowlist")
+                        | Some("gshield_set_list_enabled")
+                        | Some("gshield_add_subscription")
+                        | Some("gshield_remove_subscription")
+                        | Some("gshield_update_lists")
+                        | Some("gshield_set_auto_update")
+                        | Some("gshield_set_update_interval")
+                        | Some("gshield_save_custom_rules")
+                        | Some("gshield_remove_site_rule")
+                        | Some("gshield_clear_log")
+                        | Some("open_external_url")
                             if is_embedded_settings =>
                         {
                             let _ =
@@ -841,6 +908,9 @@ impl TabManager {
                 }
             })
             .with_navigation_handler(move |url| {
+                if let Ok(mut shared) = nav_shared_url.lock() {
+                    *shared = url.clone();
+                }
                 let _ = nav_proxy.send_event(UserEvent::TabUrlChanged { tab_id, url });
                 true
             })

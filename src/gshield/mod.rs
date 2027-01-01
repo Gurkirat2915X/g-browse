@@ -1,31 +1,107 @@
-//! G-Shield: G-browse's built-in 3-layer ad & tracker blocker.
+//! G-Shield: G-browse's built-in ad, tracker & annoyances blocker.
 //!
-//! - Layer 1: Network request blocking (domain + URL pattern + EasyList-lite
-//!   rules: `||` anchors, `@@` exceptions, `$domain=` restrictions)
-//! - Layer 2: Cosmetic CSS filtering (hides ad slots & promoted cards)
-//! - Layer 3: YouTube scriptlets (strips `adPlacements`/`playerAds`/`adSlots` + fallback skip)
+//! - Network layer: Brave's `adblock` engine (EasyList syntax, `@@` exceptions,
+//!   `$domain=`, `$script/$image/...`, `$redirect`, `$removeparam`)
+//! - Cosmetic layer: per-page hide selectors from the engine + generic
+//!   class/id rules + built-in defaults
+//! - Scriptlet layer: uBlock Origin scriptlet resources resolved by the engine
+//! - Built-in YouTube scriptlet shield (kept as a built-in init script)
 //!
-//! Platform hooks:
-//! - Windows: `windows.rs` (WebView2 `WebResourceRequested` + `AddScriptToExecuteOnDocumentCreated`)
-//! - macOS / Linux: future `WKContentRuleList` / `WebKitUserContentFilterStore` hooks
+//! Platform hooks live in `windows.rs` (WebView2 `WebResourceRequested`,
+//! `NavigationStarting`, document-start init scripts + IPC).
 
+mod engine;
+mod inject;
+mod lists;
+mod log;
+mod resources;
 mod rules;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::thread;
+use std::time::Duration;
 
+use adblock::Engine;
+use adblock::request::Request;
+use adblock::resources::Resource;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tao::event_loop::EventLoopProxy;
 
+use crate::UserEvent;
 use crate::storage::app_data_dir;
+use crate::updater::CURRENT_VERSION;
 
+use engine::RuleSource;
+use inject::{validate_cosmetic_selector, validate_selector};
+use lists::ListMetaMap;
+use log::BlockLog;
+
+pub use engine::build_engine;
+pub use inject::{BOOTSTRAP_JS, PICKER_JS};
 pub use rules::COSMETIC_AND_SCRIPTLET_JS;
+
+const MAX_CUSTOM_RULES_BYTES: usize = 1024 * 1024;
+const MAX_CUSTOM_RULES_LINES: usize = 20_000;
+const MAX_SITE_RULES: usize = 2_000;
+const MAX_REDIRECT_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LOG_LIMIT: usize = 500;
 
 pub fn gshield_dir() -> PathBuf {
     app_data_dir().join("g-shield")
+}
+
+pub fn custom_rules_path() -> PathBuf {
+    gshield_dir().join("custom-rules.txt")
+}
+
+fn site_rules_path(dir: &Path) -> PathBuf {
+    dir.join("site-rules.json")
+}
+
+fn legacy_dir() -> PathBuf {
+    app_data_dir().join("g-block")
+}
+
+/// One-time migration from the old `g-block` data directory to `g-shield`,
+/// plus the legacy `filters.txt` -> `custom-rules.txt` rename.
+fn migrate_legacy_layout(dir: &Path) {
+    let old = legacy_dir();
+    if old.exists() && !dir.exists() {
+        let _ = fs::rename(&old, dir);
+    }
+    let old_rules = dir.join("filters.txt");
+    let new_rules = dir.join("custom-rules.txt");
+    if old_rules.exists() && !new_rules.exists() {
+        let _ = fs::rename(&old_rules, &new_rules);
+    }
+}
+
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path)?;
+    }
+    Ok(())
+}
+
+fn read_file_capped(path: &Path, cap: usize) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > cap as u64 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
 }
 
 /// Extracts a lowercase host from a URL string without external crates.
@@ -45,700 +121,1557 @@ pub fn extract_host(url: &str) -> Option<String> {
     if clean.is_empty() { None } else { Some(clean) }
 }
 
-/// Upper bounds on stored network rules (built-in defaults + filters.txt
-/// combined). `should_block` runs synchronously on the WebView2 UI thread
-/// for EVERY subresource of EVERY tab, so runaway EasyList imports are
-/// capped instead of allowed to stall browsing. Rules beyond a cap are
-/// ignored with a one-time warning.
-const MAX_BLOCKED_DOMAINS: usize = 50_000;
-const MAX_BLOCKED_PATTERNS: usize = 20_000;
-
-/// Page-host restriction parsed from an EasyList `$domain=a,b|~c` option:
-/// the carrying rule only applies when the page host equals (or is a
-/// subdomain of) an include entry, and never when it matches a
-/// `~`-negated exclude entry.
-#[derive(Default)]
-struct DomainRestriction {
-    includes: Vec<String>,
-    excludes: Vec<String>,
+fn host_matches_list(host: &str, list: &[String]) -> bool {
+    list.iter().any(|entry| {
+        host == entry
+            || host
+                .strip_suffix(entry.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
-impl DomainRestriction {
-    fn matches_page_host(&self, page_host: Option<&str>) -> bool {
-        // No page host (e.g. a malformed page URL) means the restriction
-        // cannot be confirmed, so the rule must not block.
-        let Some(host) = page_host else {
-            return false;
-        };
-        if !self.excludes.is_empty() && host_matches_any(host, &self.excludes) {
-            return false;
+// ---------------------------------------------------------------------------
+// Config (v2; reads v1 files transparently)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeatureToggles {
+    pub network: bool,
+    pub cosmetic: bool,
+    pub scriptlets: bool,
+    pub redirect: bool,
+    pub removeparam: bool,
+}
+
+impl Default for FeatureToggles {
+    fn default() -> Self {
+        Self {
+            network: true,
+            cosmetic: true,
+            scriptlets: true,
+            redirect: true,
+            removeparam: true,
         }
-        self.includes.is_empty() || host_matches_any(host, &self.includes)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Subscription {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GShieldConfig {
+    pub version: u32,
+    pub global_enabled: bool,
+    pub allowlist: Vec<String>,
+    pub features: FeatureToggles,
+    pub lists_auto_update: bool,
+    pub lists_update_interval_hours: u64,
+    pub subscriptions: Vec<Subscription>,
+}
+
+impl Default for GShieldConfig {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            global_enabled: true,
+            allowlist: Vec::new(),
+            features: FeatureToggles::default(),
+            lists_auto_update: true,
+            lists_update_interval_hours: 24,
+            subscriptions: default_subscriptions(),
+        }
     }
 }
 
-/// `||domain^$domain=…` — blocks `domain`, but only on restricted page hosts.
-struct RestrictedDomain {
-    domain: String,
-    restriction: DomainRestriction,
+pub fn default_subscriptions() -> Vec<Subscription> {
+    vec![
+        Subscription {
+            id: "easylist".to_string(),
+            title: "EasyList".to_string(),
+            url: "https://easylist.to/easylist/easylist.txt".to_string(),
+            enabled: true,
+        },
+        Subscription {
+            id: "easyprivacy".to_string(),
+            title: "EasyPrivacy".to_string(),
+            url: "https://easylist.to/easylist/easyprivacy.txt".to_string(),
+            enabled: true,
+        },
+        Subscription {
+            id: "ublock-filters".to_string(),
+            title: "uBlock filters".to_string(),
+            url: "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/filters.txt"
+                .to_string(),
+            enabled: false,
+        },
+        Subscription {
+            id: "ublock-badware".to_string(),
+            title: "uBlock filters – Badware risks".to_string(),
+            url: "https://raw.githubusercontent.com/gorhill/uBlock/master/filters/badware.txt"
+                .to_string(),
+            enabled: false,
+        },
+        Subscription {
+            id: "easylist-cookie".to_string(),
+            title: "EasyList Cookie".to_string(),
+            url: "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt".to_string(),
+            enabled: false,
+        },
+    ]
 }
 
-/// `pattern$domain=…` — blocks URLs containing `pattern`, but only on
-/// restricted page hosts.
-struct RestrictedPattern {
-    pattern: String,
-    restriction: DomainRestriction,
-}
-
-#[derive(Default)]
-struct GShieldState {
-    global_enabled: bool,
-    blocked_domains: HashSet<String>,
-    blocked_patterns: Vec<String>,
-    /// `$domain=`-restricted `||domain^` rules. Kept separate from
-    /// `blocked_domains` so the hot unrestricted path stays a single
-    /// hash-set lookup.
-    restricted_domains: Vec<RestrictedDomain>,
-    /// `$domain=`-restricted substring rules, kept separate for the same
-    /// reason.
-    restricted_patterns: Vec<RestrictedPattern>,
-    /// EasyList `@@||domain^` exception hosts — requests to these are never
-    /// blocked (checked before every block rule).
-    exception_domains: HashSet<String>,
-    allowlist: HashSet<String>,
-}
-
-/// True for EasyList/AdGuard cosmetic-selector syntax (`##`, `#@#`, `#?#`,
-/// `#$#`, `#%#`, `#@%#`). These rules target DOM elements, not network
-/// requests, so they can never match a request URL — drop them instead of
-/// storing dead weight.
-fn is_cosmetic_rule(rule: &str) -> bool {
-    rule.contains("##")
-        || rule.contains("#@#")
-        || rule.contains("#?#")
-        || rule.contains("#$#")
-        || rule.contains("#%#")
-        || rule.contains("#@%#")
-}
-
-/// Extracts the `$domain=a,b|~c` restriction from an EasyList option list.
-///
-/// Returns `None` when no usable `domain=` option is present — the caller
-/// then treats the rule as unconstrained (today's behavior for all other
-/// options). EasyList separates the entries with `|`, but comma-separated
-/// entries also appear in the wild — both are accepted. The entry list runs
-/// to the end of the option string: a trailing unknown option swallowed that
-/// way can only add a phantom entry that never matches a real page host.
-fn parse_domain_option(options: &str) -> Option<DomainRestriction> {
-    let chunks: Vec<&str> = options.split(',').collect();
-    let idx = chunks.iter().position(|c| c.starts_with("domain="))?;
-    let joined = chunks[idx..].join(",");
-    let value = joined.strip_prefix("domain=")?;
-
-    let mut restriction = DomainRestriction::default();
-    for entry in value.split([',', '|']) {
-        let (negated, clean) = match entry.trim().strip_prefix('~') {
-            Some(rest) => (true, rest.trim()),
-            None => (false, entry.trim()),
-        };
-        if clean.is_empty() || clean.contains('*') {
-            continue;
+fn normalize_config(cfg: &mut GShieldConfig) {
+    cfg.version = 2;
+    cfg.allowlist = cfg
+        .allowlist
+        .iter()
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains(' '))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    cfg.allowlist.sort();
+    cfg.lists_update_interval_hours = cfg.lists_update_interval_hours.clamp(1, 168);
+    let mut fixed: Vec<Subscription> = Vec::new();
+    for mut sub in cfg.subscriptions.drain(..) {
+        sub.title = sub.title.trim().to_string();
+        sub.url = sub.url.trim().to_string();
+        if !lists::is_safe_id(&sub.id) {
+            sub.id = lists::make_id(&sub.title, &fixed);
         }
-        let domain = clean.to_lowercase();
-        if negated {
-            restriction.excludes.push(domain);
-        } else {
-            restriction.includes.push(domain);
+        if sub.title.is_empty() {
+            sub.title = sub
+                .url
+                .split_once("://")
+                .map(|(_, r)| r.split('/').next().unwrap_or(r))
+                .unwrap_or(&sub.url)
+                .to_string();
+        }
+        if fixed.iter().any(|s| s.id == sub.id) {
+            sub.id = lists::make_id(&sub.title, &fixed);
+        }
+        fixed.push(sub);
+    }
+    cfg.subscriptions = fixed;
+}
+
+/// Reads `config.json`; returns `(config, needs_v2_write)`.
+fn load_config_file(path: &Path) -> (GShieldConfig, bool) {
+    let Some(raw) = read_file_capped(path, 256 * 1024) else {
+        return (GShieldConfig::default(), false);
+    };
+    let is_v2 = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("version").and_then(Value::as_u64))
+        == Some(2);
+    let mut cfg = serde_json::from_str::<GShieldConfig>(&raw).unwrap_or_default();
+    normalize_config(&mut cfg);
+    (cfg, !is_v2)
+}
+
+// ---------------------------------------------------------------------------
+// Randomized test fixtures
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteRule {
+    pub host: String,
+    pub selector: String,
+}
+
+fn load_site_rules(dir: &Path) -> Vec<SiteRule> {
+    let Some(raw) = read_file_capped(&site_rules_path(dir), 512 * 1024) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<SiteRule>>(&raw).unwrap_or_default()
+}
+
+fn save_site_rules(dir: &Path, rules: &[SiteRule]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(rules).map_err(|e| format!("serialize: {e}"))?;
+    write_atomic(&site_rules_path(dir), json.as_bytes()).map_err(|e| format!("write: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Request decision
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LookupAction {
+    Allow,
+    Block,
+    Redirect { content_type: String, body: Vec<u8> },
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub action: LookupAction,
+    pub matched_rule: Option<String>,
+    pub matched_source: Option<String>,
+}
+
+impl CheckResult {
+    pub fn allow() -> Self {
+        Self {
+            action: LookupAction::Allow,
+            matched_rule: None,
+            matched_source: None,
         }
     }
-    // A `$domain=` with no usable entries behaves as if it were absent.
-    if restriction.includes.is_empty() && restriction.excludes.is_empty() {
+}
+
+fn decode_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let is_base64 = meta
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    if !is_base64 {
         return None;
     }
-    Some(restriction)
+    let mime = meta.split(';').next().unwrap_or("").trim();
+    let mime = if mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        mime
+    };
+    let bytes = BASE64_STANDARD.decode(data.as_bytes()).ok()?;
+    if bytes.len() > MAX_REDIRECT_BODY_BYTES {
+        return None;
+    }
+    Some((mime.to_string(), bytes))
 }
 
-/// Parses EasyList-lite filter rules from `raw` into `state` (layered on
-/// top of the built-in defaults `load()` has already inserted).
-///
-/// Supported rule forms:
-/// - `||domain^`              block every request to `domain` (subdomains included)
-/// - `@@||domain^`            exception: requests to `domain` are never blocked
-/// - `<rule>$domain=a,b|~c`   the rule applies only on pages whose host is
-///   (a subdomain of) `a`/`b`, never on `~`-negated hosts
-/// - `substring` (5+ chars)   block any http(s) URL containing it
-///
-/// Skipped as dead weight that can never match a request: `!` comments,
-/// `[...]` section headers, cosmetic rules, single-`|`-anchored or other
-/// pipe-containing base rules (URLs cannot contain `|`), and
-/// `*`-containing domains.
-///
-/// Other/unknown options (`$third-party`, `$script`, `image=`, …) keep the
-/// historic behavior: the base rule applies and the option is ignored.
-fn parse_filter_rules(raw: &str, state: &mut GShieldState) {
-    let mut warned_domain_cap = false;
-    let mut warned_pattern_cap = false;
+pub struct CosmeticPayload {
+    pub selectors: Vec<String>,
+    pub scriptlets: String,
+}
 
-    for line in raw.lines() {
-        let rule = line.trim();
-        if rule.is_empty() || rule.starts_with('!') || rule.starts_with('[') {
-            continue;
-        }
-        if is_cosmetic_rule(rule) {
-            continue;
-        }
+// ---------------------------------------------------------------------------
+// Worker (background list updates + engine rebuilds)
+// ---------------------------------------------------------------------------
 
-        // `@@||domain^` exceptions whitelist a request host (checked with
-        // dot-boundary suffix semantics in `should_block`). Any other `@@`
-        // form stays ignored exactly as before.
-        if let Some(rest) = rule.strip_prefix("@@") {
-            if let Some(domain_part) = rest.strip_prefix("||") {
-                let domain = domain_part
-                    .split(['^', '/', '$'])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_lowercase();
-                if !domain.is_empty() && !domain.contains('*') && !domain.contains('|') {
-                    state.exception_domains.insert(domain);
+enum WorkerCmd {
+    Rebuild,
+    UpdateLists { force: bool },
+}
+
+struct UpdateOutcome {
+    content_changed: bool,
+    meta_changed: bool,
+}
+
+fn worker_loop(
+    weak: Weak<GShieldInner>,
+    rx: Receiver<WorkerCmd>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(900)) {
+            Ok(cmd) => cmd,
+            Err(RecvTimeoutError::Timeout) => WorkerCmd::UpdateLists { force: false },
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        match cmd {
+            WorkerCmd::Rebuild => {
+                rebuild_now(&inner);
+                let _ = proxy.send_event(UserEvent::GShieldChanged);
+            }
+            WorkerCmd::UpdateLists { force } => {
+                let outcome = update_lists(&inner, force);
+                if outcome.content_changed {
+                    rebuild_now(&inner);
                 }
-            }
-            continue;
-        }
-
-        // Everything before the first `$` is the base rule; the rest is an
-        // option list (`domain=`, `third-party`, …).
-        let (base, options) = rule.split_once('$').unwrap_or((rule, ""));
-
-        if let Some(domain_part) = base.strip_prefix("||") {
-            let domain = domain_part
-                .split(['^', '/'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            // `*` wildcards and stray pipes can never match a real host.
-            if domain.is_empty() || domain.contains('*') || domain.contains('|') {
-                continue;
-            }
-            if state.blocked_domains.len() + state.restricted_domains.len() >= MAX_BLOCKED_DOMAINS {
-                warn_rule_cap_once(&mut warned_domain_cap, "domain", MAX_BLOCKED_DOMAINS);
-                continue;
-            }
-            match parse_domain_option(options) {
-                Some(restriction) => state.restricted_domains.push(RestrictedDomain {
-                    domain,
-                    restriction,
-                }),
-                None => {
-                    state.blocked_domains.insert(domain);
+                if outcome.content_changed || outcome.meta_changed {
+                    let _ = proxy.send_event(UserEvent::GShieldChanged);
                 }
-            }
-        } else {
-            // Single-`|`-anchored rules (`|http://ads.`) — and any other
-            // pipe-containing base — can never match a URL.
-            if base.contains('|') {
-                continue;
-            }
-            let pattern = base.trim().to_lowercase();
-            if pattern.len() < 5 {
-                continue;
-            }
-            if state.blocked_patterns.len() + state.restricted_patterns.len()
-                >= MAX_BLOCKED_PATTERNS
-            {
-                warn_rule_cap_once(&mut warned_pattern_cap, "pattern", MAX_BLOCKED_PATTERNS);
-                continue;
-            }
-            match parse_domain_option(options) {
-                Some(restriction) => state.restricted_patterns.push(RestrictedPattern {
-                    pattern,
-                    restriction,
-                }),
-                None => state.blocked_patterns.push(pattern),
             }
         }
     }
 }
 
-/// Prints the one-time rule-cap warning (at most once per category per
-/// `load()`).
-fn warn_rule_cap_once(warned: &mut bool, kind: &str, cap: usize) {
-    if *warned {
-        return;
+fn update_lists(inner: &GShieldInner, force: bool) -> UpdateOutcome {
+    let mut outcome = UpdateOutcome {
+        content_changed: false,
+        meta_changed: false,
+    };
+    if !inner.persist {
+        return outcome;
     }
-    *warned = true;
-    eprintln!("g-shield: {cap} {kind}-rule cap reached; further {kind} rules are ignored");
+    let cfg = match inner.config.read() {
+        Ok(c) => c.clone(),
+        Err(_) => return outcome,
+    };
+    if !force && !cfg.lists_auto_update {
+        return outcome;
+    }
+
+    let ua = format!("g-browse/{CURRENT_VERSION}");
+    let mut meta = match inner.meta.lock() {
+        Ok(m) => m.clone(),
+        Err(_) => return outcome,
+    };
+    inner.updating.store(true, Ordering::SeqCst);
+
+    for sub in &cfg.subscriptions {
+        if !sub.enabled || !lists::is_safe_id(&sub.id) {
+            continue;
+        }
+        if lists::validate_subscription_url(&sub.url).is_err() {
+            let entry = meta.entry(sub.id.clone()).or_default();
+            if entry.error.as_deref() != Some("invalid subscription URL") {
+                entry.error = Some("invalid subscription URL".to_string());
+                outcome.meta_changed = true;
+            }
+            continue;
+        }
+        let entry = meta.entry(sub.id.clone()).or_default();
+        if !force && !lists::is_stale(entry, cfg.lists_update_interval_hours) {
+            continue;
+        }
+        let previous_error = entry.error.clone();
+        match lists::download_list(&inner.dir, sub, entry, &ua) {
+            Ok(true) => {
+                outcome.content_changed = true;
+                outcome.meta_changed = true;
+            }
+            Ok(false) => {
+                if entry.error != previous_error || entry.error.is_some() {
+                    entry.error = None;
+                    outcome.meta_changed = true;
+                }
+            }
+            Err(err) => {
+                entry.error = Some(err);
+                outcome.meta_changed = true;
+            }
+        }
+    }
+
+    inner.updating.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = inner.meta.lock() {
+        *guard = meta;
+    }
+    if (outcome.meta_changed || outcome.content_changed)
+        && let Ok(m) = inner.meta.lock()
+    {
+        let _ = lists::save_meta(&inner.dir, &m);
+    }
+    outcome
 }
 
-/// Thread-safe G-Shield engine shared across all tabs.
+fn collect_sources(dir: &Path, cfg: &GShieldConfig) -> Vec<RuleSource> {
+    let mut out = Vec::new();
+    out.push(RuleSource {
+        name: "Built-in rules".to_string(),
+        list_id: None,
+        text: resources::builtin_rules(),
+    });
+    let custom = read_file_capped(&dir.join("custom-rules.txt"), MAX_CUSTOM_RULES_BYTES)
+        .or_else(|| read_file_capped(&dir.join("filters.txt"), MAX_CUSTOM_RULES_BYTES))
+        .unwrap_or_default();
+    out.push(RuleSource {
+        name: "Custom rules".to_string(),
+        list_id: None,
+        text: custom,
+    });
+    let picker_text = load_site_rules(dir)
+        .into_iter()
+        .filter(|r| !r.host.trim().is_empty() && !r.selector.trim().is_empty())
+        .map(|r| format!("{}##{}", r.host.trim(), r.selector.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push(RuleSource {
+        name: "Element picker".to_string(),
+        list_id: None,
+        text: picker_text,
+    });
+    for sub in &cfg.subscriptions {
+        if !sub.enabled || !lists::is_safe_id(&sub.id) {
+            continue;
+        }
+        let path = lists::list_file(dir, &sub.id);
+        if let Some(text) = read_file_capped(&path, lists::MAX_LIST_BYTES) {
+            out.push(RuleSource {
+                name: sub.title.clone(),
+                list_id: Some(sub.id.clone()),
+                text,
+            });
+        }
+    }
+    out
+}
+
+fn rebuild_now(inner: &GShieldInner) {
+    let cfg = match inner.config.read() {
+        Ok(c) => c.clone(),
+        Err(_) => return,
+    };
+    let sources = collect_sources(&inner.dir, &cfg);
+    let built = build_engine(&sources, &inner.resources);
+
+    if let Ok(mut guard) = inner.engine.write() {
+        *guard = built.engine;
+    }
+    let names: Vec<String> = built
+        .source_counts
+        .iter()
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    if let Ok(mut guard) = inner.source_names.write() {
+        *guard = names;
+    }
+    inner.rules_count.store(built.rules_count, Ordering::SeqCst);
+
+    if inner.persist
+        && let Ok(mut meta) = inner.meta.lock()
+    {
+        let mut changed = false;
+        for (i, source) in sources.iter().enumerate() {
+            let Some(id) = &source.list_id else {
+                continue;
+            };
+            if let Some((_, net, cos)) = built.source_counts.get(i) {
+                let entry = meta.entry(id.clone()).or_default();
+                let total = (*net + *cos) as usize;
+                if entry.rules != total {
+                    entry.rules = total;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = lists::save_meta(&inner.dir, &meta);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine facade
+// ---------------------------------------------------------------------------
+
+struct GShieldInner {
+    dir: PathBuf,
+    persist: bool,
+    config: RwLock<GShieldConfig>,
+    engine: RwLock<Arc<Engine>>,
+    resources: Arc<Vec<Resource>>,
+    source_names: RwLock<Vec<String>>,
+    rules_count: AtomicUsize,
+    meta: Mutex<ListMetaMap>,
+    log: Mutex<BlockLog>,
+    worker_tx: Mutex<Option<Sender<WorkerCmd>>>,
+    updating: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct GShieldEngine {
-    state: Arc<RwLock<GShieldState>>,
-    config_path: PathBuf,
+    inner: Arc<GShieldInner>,
 }
 
 impl GShieldEngine {
-    pub fn load() -> Self {
+    pub fn load(incognito: bool, proxy: EventLoopProxy<UserEvent>) -> Self {
         let dir = gshield_dir();
-        let _ = fs::create_dir_all(&dir);
+        migrate_legacy_layout(&dir);
+        let persist = !incognito;
+        if persist {
+            let _ = fs::create_dir_all(&dir);
+        }
+
         let config_path = dir.join("config.json");
-        let filters_path = dir.join("filters.txt");
-
-        let mut state = GShieldState {
-            global_enabled: true,
-            ..Default::default()
-        };
-
-        for d in rules::DEFAULT_BLOCKED_DOMAINS {
-            state.blocked_domains.insert((*d).to_lowercase());
-        }
-        for p in rules::DEFAULT_BLOCKED_PATTERNS {
-            state.blocked_patterns.push((*p).to_lowercase());
-        }
-
-        // Load optional user / EasyList-lite rules from `%LOCALAPPDATA%\g-browse\g-shield\filters.txt`.
-        if let Ok(raw) = fs::read_to_string(&filters_path) {
-            parse_filter_rules(&raw, &mut state);
-        } else {
-            let starter = "! G-Shield custom filter rules - one per line, EasyList-lite semantics:\n\
-                           !\n\
-                           !   ||domain^                     block every request to `domain` and its subdomains\n\
-                           !   ||domain^$domain=a.com|~b.com block `domain` only on pages whose host is `a.com`\n\
-                           !                                 (or a subdomain), never on `~b.com` pages\n\
-                           !   @@||domain^                   exception: requests to `domain` are never blocked\n\
-                           !   substring (5+ characters)     block any http(s) URL containing the substring\n\
-                           !\n\
-                           !   `!` lines are comments; `[Adblock Plus]` headers are ignored. Cosmetic\n\
-                           !   rules (##, #@#, #?#, ...), * wildcards, and |-anchored rules are skipped.\n\
-                           !   Other options ($third-party, $script, ...) are ignored: the base rule\n\
-                           !   still applies.\n\
-                           !   Caps: at most 50000 domain rules and 20000 substring rules are kept\n\
-                           !   (built-ins + this file combined); further rules are ignored.\n\
-                           !\n\
-                           ! Examples:\n\
-                           ! ||ads.example.com^\n\
-                           ! ||tracker.example.net^$domain=videos.example.net\n\
-                           ! @@||cdn.example.com^\n\
-                           ! /banner-ad/\n";
-            let _ = fs::write(&filters_path, starter);
-        }
-
-        // Load saved global toggle & per-site allowlist.
-        if let Ok(raw) = fs::read_to_string(&config_path)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        let (cfg, needs_v2_write) = load_config_file(&config_path);
+        if persist
+            && needs_v2_write
+            && let Ok(json) = serde_json::to_string_pretty(&cfg)
         {
-            if let Some(enabled) = val.get("global_enabled").and_then(Value::as_bool) {
-                state.global_enabled = enabled;
-            }
-            if let Some(arr) = val.get("allowlist").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(domain) = item.as_str() {
-                        let clean = domain.trim().to_lowercase();
-                        if !clean.is_empty() {
-                            state.allowlist.insert(clean);
-                        }
+            let _ = write_atomic(&config_path, json.as_bytes());
+        }
+        if persist && !dir.join("custom-rules.txt").exists() {
+            let _ = fs::write(dir.join("custom-rules.txt"), CUSTOM_RULES_STARTER);
+        }
+
+        let resources = Arc::new(resources::builtin_resources());
+        let mut meta = lists::load_meta(&dir);
+        let sources = collect_sources(&dir, &cfg);
+        let built = build_engine(&sources, &resources);
+
+        if persist {
+            let mut changed = false;
+            for (i, source) in sources.iter().enumerate() {
+                let Some(id) = &source.list_id else {
+                    continue;
+                };
+                if let Some((_, net, cos)) = built.source_counts.get(i) {
+                    let entry = meta.entry(id.clone()).or_default();
+                    let total = (*net + *cos) as usize;
+                    if entry.rules != total {
+                        entry.rules = total;
+                        changed = true;
                     }
+                }
+            }
+            if changed {
+                let _ = lists::save_meta(&dir, &meta);
+            }
+        }
+
+        let source_names = built
+            .source_counts
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect();
+
+        let inner = Arc::new(GShieldInner {
+            dir,
+            persist,
+            config: RwLock::new(cfg),
+            engine: RwLock::new(built.engine),
+            resources,
+            source_names: RwLock::new(source_names),
+            rules_count: AtomicUsize::new(built.rules_count),
+            meta: Mutex::new(meta),
+            log: Mutex::new(BlockLog::new()),
+            worker_tx: Mutex::new(None),
+            updating: AtomicBool::new(false),
+        });
+
+        let engine = Self { inner };
+
+        if persist {
+            let (tx, rx) = mpsc::channel::<WorkerCmd>();
+            if let Ok(mut guard) = engine.inner.worker_tx.lock() {
+                *guard = Some(tx.clone());
+            }
+            let weak = Arc::downgrade(&engine.inner);
+            let _ = thread::Builder::new()
+                .name("gshield-worker".to_string())
+                .spawn(move || worker_loop(weak, rx, proxy));
+
+            // Kick a startup update check when auto-update is on and any
+            // enabled list is missing or stale.
+            let cfg = engine.load_config();
+            if cfg.lists_auto_update {
+                let meta = engine
+                    .inner
+                    .meta
+                    .lock()
+                    .map(|m| m.clone())
+                    .unwrap_or_default();
+                let needs_update = cfg.subscriptions.iter().any(|sub| {
+                    sub.enabled
+                        && lists::is_safe_id(&sub.id)
+                        && !lists::list_file(&engine.inner.dir, &sub.id).exists()
+                        || (sub.enabled
+                            && meta
+                                .get(&sub.id)
+                                .map(|m| lists::is_stale(m, cfg.lists_update_interval_hours))
+                                .unwrap_or(true))
+                });
+                if needs_update {
+                    let _ = tx.send(WorkerCmd::UpdateLists { force: false });
                 }
             }
         }
 
-        Self {
-            state: Arc::new(RwLock::new(state)),
-            config_path,
+        engine
+    }
+
+    fn load_config(&self) -> GShieldConfig {
+        self.inner
+            .config
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    fn save_config(&self, cfg: &GShieldConfig) {
+        if !self.inner.persist {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string_pretty(cfg) {
+            let _ = write_atomic(&self.inner.dir.join("config.json"), json.as_bytes());
+        }
+    }
+
+    fn update_config<R>(&self, f: impl FnOnce(&mut GShieldConfig) -> R) -> Option<R> {
+        let mut guard = self.inner.config.write().ok()?;
+        let result = f(&mut guard);
+        normalize_config(&mut guard);
+        self.save_config(&guard);
+        Some(result)
+    }
+
+    fn send_worker(&self, cmd: WorkerCmd) -> bool {
+        if let Ok(guard) = self.inner.worker_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            return tx.send(cmd).is_ok();
+        }
+        false
+    }
+
+    fn trigger_rebuild(&self) {
+        if !self.send_worker(WorkerCmd::Rebuild) {
+            rebuild_now(&self.inner);
         }
     }
 
     pub fn is_global_enabled(&self) -> bool {
-        self.state.read().map(|g| g.global_enabled).unwrap_or(true)
+        self.load_config().global_enabled
     }
 
     pub fn toggle_global(&self) -> bool {
-        let (enabled, snapshot) = {
-            let Ok(mut guard) = self.state.write() else {
-                return true;
-            };
-            guard.global_enabled = !guard.global_enabled;
-            let mut list: Vec<String> = guard.allowlist.iter().cloned().collect();
-            list.sort();
-            (guard.global_enabled, list)
-        };
-        let payload = json!({ "global_enabled": enabled, "allowlist": snapshot });
-        if let Ok(data) = serde_json::to_string_pretty(&payload) {
-            let _ = fs::write(&self.config_path, data);
-        }
-        enabled
+        self.update_config(|cfg| {
+            cfg.global_enabled = !cfg.global_enabled;
+            cfg.global_enabled
+        })
+        .unwrap_or(true)
     }
 
     pub fn is_site_enabled(&self, page_url: &str) -> bool {
-        let Ok(guard) = self.state.read() else {
-            return true;
-        };
-        if !guard.global_enabled {
-            return false;
-        }
-        let Some(host) = extract_host(page_url) else {
-            return true;
-        };
-        !host_matches_set(&host, &guard.allowlist)
+        let cfg = self.load_config();
+        site_allowed(&cfg, page_url)
     }
 
     pub fn toggle_site(&self, page_url: &str) -> bool {
         let Some(host) = extract_host(page_url) else {
             return true;
         };
-        let (global_enabled, enabled, snapshot) = {
-            let Ok(mut guard) = self.state.write() else {
-                return true;
-            };
-            let enabled = if guard.allowlist.remove(&host) {
+        self.update_config(|cfg| {
+            if let Some(pos) = cfg.allowlist.iter().position(|h| h == &host) {
+                cfg.allowlist.remove(pos);
                 true
             } else {
-                guard.allowlist.insert(host);
+                cfg.allowlist.push(host.clone());
                 false
-            };
-            let mut list: Vec<String> = guard.allowlist.iter().cloned().collect();
-            list.sort();
-            (guard.global_enabled, enabled, list)
-        };
+            }
+        })
+        .unwrap_or(true)
+    }
 
-        let payload = json!({ "global_enabled": global_enabled, "allowlist": snapshot });
-        if let Ok(data) = serde_json::to_string_pretty(&payload) {
-            let _ = fs::write(&self.config_path, data);
+    pub fn add_allowlist(&self, host: &str) -> Result<(), String> {
+        let host = host.trim().to_lowercase();
+        if host.is_empty()
+            || host.len() > 253
+            || host.contains('/')
+            || host.contains(' ')
+            || host.contains('*')
+            || host.contains(':')
+        {
+            return Err("enter a plain domain like example.com".to_string());
         }
-        enabled
+        self.update_config(|cfg| {
+            if !cfg.allowlist.iter().any(|h| h == &host) {
+                cfg.allowlist.push(host);
+            }
+        });
+        Ok(())
+    }
+
+    pub fn remove_allowlist(&self, host: &str) -> Result<(), String> {
+        let host = host.trim().to_lowercase();
+        self.update_config(|cfg| {
+            cfg.allowlist.retain(|h| h != &host);
+        });
+        Ok(())
+    }
+
+    pub fn features(&self) -> FeatureToggles {
+        self.load_config().features
+    }
+
+    pub fn set_feature(&self, name: &str, enabled: bool) -> bool {
+        self.update_config(|cfg| match name {
+            "network" => {
+                cfg.features.network = enabled;
+                true
+            }
+            "cosmetic" => {
+                cfg.features.cosmetic = enabled;
+                true
+            }
+            "scriptlets" => {
+                cfg.features.scriptlets = enabled;
+                true
+            }
+            "redirect" => {
+                cfg.features.redirect = enabled;
+                true
+            }
+            "removeparam" => {
+                cfg.features.removeparam = enabled;
+                true
+            }
+            _ => false,
+        })
+        .unwrap_or(false)
     }
 
     pub fn rules_count(&self) -> usize {
-        self.state
-            .read()
-            .map(|g| {
-                g.blocked_domains.len()
-                    + g.blocked_patterns.len()
-                    + g.restricted_domains.len()
-                    + g.restricted_patterns.len()
-            })
-            .unwrap_or(0)
+        self.inner.rules_count.load(Ordering::SeqCst)
     }
 
-    /// Test-only constructor: builds an engine from explicit state without
-    /// touching `%LOCALAPPDATA%\g-browse` or the filesystem.
-    #[cfg(test)]
-    fn from_parts(state: GShieldState) -> Self {
-        Self {
-            state: Arc::new(RwLock::new(state)),
-            config_path: PathBuf::new(),
-        }
+    pub fn is_updating(&self) -> bool {
+        self.inner.updating.load(Ordering::SeqCst)
     }
 
-    /// Returns true if `request_url` should be blocked when loading on `page_url`.
-    pub fn should_block(&self, request_url: &str, page_url: &str) -> bool {
+    /// Evaluates a network request against the current engine. Thread-safe and
+    /// allocation-light; called from the WebView2 UI thread for every request.
+    pub fn check_request(
+        &self,
+        request_url: &str,
+        page_url: &str,
+        resource_type: &str,
+        method: &str,
+    ) -> CheckResult {
         if !(request_url.starts_with("http://") || request_url.starts_with("https://")) {
-            return false;
+            return CheckResult::allow();
         }
-        let Ok(guard) = self.state.read() else {
-            return false;
-        };
-        if !guard.global_enabled {
-            return false;
+        let cfg = self.load_config();
+        if !cfg.global_enabled || !cfg.features.network {
+            return CheckResult::allow();
+        }
+        if !page_url.is_empty() && !site_allowed(&cfg, page_url) {
+            return CheckResult::allow();
         }
 
-        // The page host is only needed when a per-site rule exists — skip
-        // the extraction/allocation entirely on the common unrestricted
-        // path (this runs on the UI thread for every subresource).
-        let page_host = if guard.allowlist.is_empty()
-            && guard.restricted_domains.is_empty()
-            && guard.restricted_patterns.is_empty()
-        {
-            None
+        let engine = match self.inner.engine.read() {
+            Ok(g) => g.clone(),
+            Err(_) => return CheckResult::allow(),
+        };
+        let source_url = if page_url.is_empty() {
+            request_url
         } else {
-            extract_host(page_url)
+            page_url
+        };
+        let Ok(req) = Request::new(request_url, source_url, resource_type, method) else {
+            return CheckResult::allow();
+        };
+        let res = engine.check_network_request(&req);
+        if !res.should_block() {
+            return CheckResult {
+                action: LookupAction::Allow,
+                matched_rule: None,
+                matched_source: None,
+            };
+        }
+
+        let mut matched_rule = None;
+        let mut matched_source = None;
+        if let Some(debug) = &res.filter {
+            matched_rule = debug.raw_line.clone();
+            if let Some(loc) = &debug.source_location {
+                matched_source = self
+                    .inner
+                    .source_names
+                    .read()
+                    .ok()
+                    .and_then(|names| names.get(loc.source_index as usize).cloned());
+            }
+        }
+
+        let action = if cfg.features.redirect
+            && let Some(uri) = res.redirect.as_deref()
+            && let Some((content_type, body)) = decode_data_uri(uri)
+        {
+            LookupAction::Redirect { content_type, body }
+        } else {
+            LookupAction::Block
         };
 
-        // Site allowlist: G-Shield is off for this site entirely.
-        if let Some(host) = page_host.as_deref()
-            && !guard.allowlist.is_empty()
-            && host_matches_set(host, &guard.allowlist)
-        {
-            return false;
+        CheckResult {
+            action,
+            matched_rule,
+            matched_source,
         }
+    }
 
-        let lower = request_url.to_lowercase();
-        let req_host = extract_host_slice(&lower);
-
-        // EasyList `@@||domain^` exceptions: a request host listed here is
-        // never blocked — checked BEFORE every block rule below.
-        if let Some(host) = req_host
-            && !guard.exception_domains.is_empty()
-            && host_matches_set(host, &guard.exception_domains)
-        {
-            return false;
+    /// Returns a cleaned navigation URL when a `$removeparam` rule applies.
+    pub fn rewrite_url(&self, url: &str) -> Option<String> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return None;
         }
-
-        // Unrestricted rules: hash-set domain lookup + linear pattern scan.
-        if let Some(host) = req_host
-            && host_matches_set(host, &guard.blocked_domains)
-        {
-            return true;
+        let cfg = self.load_config();
+        if !cfg.global_enabled || !cfg.features.removeparam || !site_allowed(&cfg, url) {
+            return None;
         }
-        if guard.blocked_patterns.iter().any(|p| lower.contains(p)) {
-            return true;
+        let engine = self.inner.engine.read().ok()?.clone();
+        let req = Request::new(url, url, "document", "get").ok()?;
+        let res = engine.check_network_request(&req);
+        if res.should_block() {
+            return None;
         }
+        let rewritten = res.rewritten_url?;
+        if rewritten != url {
+            Some(rewritten)
+        } else {
+            None
+        }
+    }
 
-        // `$domain=`-restricted rules: small vectors, only touched when a
-        // user filter actually uses the option.
-        if let Some(host) = req_host {
-            for rule in &guard.restricted_domains {
-                if host_matches_domain(host, &rule.domain)
-                    && rule.restriction.matches_page_host(page_host.as_deref())
-                {
-                    return true;
+    pub fn log_block(
+        &self,
+        tab_id: u64,
+        page_url: &str,
+        url: &str,
+        resource_type: &str,
+        result: &CheckResult,
+    ) {
+        let action = match result.action {
+            LookupAction::Block => "blocked",
+            LookupAction::Redirect { .. } => "redirected",
+            LookupAction::Allow => return,
+        };
+        let host = extract_host(page_url).unwrap_or_default();
+        if let Ok(mut log) = self.inner.log.lock() {
+            log.push(
+                tab_id,
+                &host,
+                url,
+                resource_type,
+                action,
+                result.matched_rule.as_deref(),
+                result.matched_source.as_deref(),
+            );
+        }
+    }
+
+    pub fn recent_log_json(&self, limit: usize) -> Value {
+        let limit = limit.clamp(1, MAX_LOG_LIMIT);
+        let entries = self
+            .inner
+            .log
+            .lock()
+            .map(|log| log.recent(limit))
+            .unwrap_or_default();
+        Value::Array(entries)
+    }
+
+    pub fn clear_log(&self) {
+        if let Ok(mut log) = self.inner.log.lock() {
+            log.clear();
+        }
+    }
+
+    /// Per-page cosmetic selectors + scriptlet JS from the engine.
+    pub fn cosmetic_payload(&self, page_url: &str) -> CosmeticPayload {
+        let cfg = self.load_config();
+        let active = site_allowed(&cfg, page_url);
+        let cosmetic = active && cfg.features.cosmetic;
+        let scriptlets = active && cfg.features.scriptlets;
+        if !cosmetic && !scriptlets {
+            return CosmeticPayload {
+                selectors: Vec::new(),
+                scriptlets: String::new(),
+            };
+        }
+        let engine = match self.inner.engine.read() {
+            Ok(g) => g.clone(),
+            Err(_) => {
+                return CosmeticPayload {
+                    selectors: Vec::new(),
+                    scriptlets: String::new(),
+                };
+            }
+        };
+        let cos = engine.url_cosmetic_resources(page_url);
+        let selectors = if cosmetic {
+            cos.hide_selectors
+                .iter()
+                .filter_map(|s| validate_cosmetic_selector(s))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        CosmeticPayload {
+            selectors,
+            scriptlets: if scriptlets {
+                cos.injected_script
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    /// Generic class/id selectors for the classes/ids seen on the page.
+    pub fn generic_selectors(
+        &self,
+        page_url: &str,
+        classes: &[String],
+        ids: &[String],
+    ) -> Vec<String> {
+        let cfg = self.load_config();
+        if !cfg.features.cosmetic || !site_allowed(&cfg, page_url) {
+            return Vec::new();
+        }
+        let Ok(engine) = self.inner.engine.read().map(|g| g.clone()) else {
+            return Vec::new();
+        };
+        let cos = engine.url_cosmetic_resources(page_url);
+        if cos.generichide {
+            return Vec::new();
+        }
+        engine
+            .hidden_class_id_selectors(
+                classes.iter().map(|s| s.as_str()),
+                ids.iter().map(|s| s.as_str()),
+                &cos.exceptions,
+            )
+            .into_iter()
+            .filter_map(|s| validate_cosmetic_selector(&s))
+            .collect()
+    }
+
+    // ---- List management ------------------------------------------------
+
+    pub fn update_lists_now(&self) {
+        if !self.send_worker(WorkerCmd::UpdateLists { force: true }) && self.inner.persist {
+            // no worker (should not happen for persistent engines) — run sync
+            let outcome = update_lists(&self.inner, true);
+            if outcome.content_changed {
+                rebuild_now(&self.inner);
+            }
+        }
+    }
+
+    pub fn set_lists_auto_update(&self, on: bool) {
+        self.update_config(|cfg| cfg.lists_auto_update = on);
+    }
+
+    pub fn set_update_interval_hours(&self, hours: u64) {
+        self.update_config(|cfg| cfg.lists_update_interval_hours = hours.clamp(1, 168));
+    }
+
+    pub fn set_list_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let found = self
+            .update_config(|cfg| {
+                if let Some(sub) = cfg.subscriptions.iter_mut().find(|s| s.id == id) {
+                    sub.enabled = enabled;
+                    true
+                } else {
+                    false
                 }
-            }
+            })
+            .unwrap_or(false);
+        if !found {
+            return Err("unknown filter list".to_string());
         }
-        for rule in &guard.restricted_patterns {
-            if rule.restriction.matches_page_host(page_host.as_deref())
-                && lower.contains(&rule.pattern)
-            {
-                return true;
-            }
+        self.trigger_rebuild();
+        if enabled {
+            let _ = self.send_worker(WorkerCmd::UpdateLists { force: false });
         }
+        Ok(())
+    }
 
-        false
+    pub fn add_subscription(&self, title: &str, url: &str) -> Result<String, String> {
+        let url = lists::validate_subscription_url(url)?;
+        let title = title.trim();
+        let id = self
+            .update_config(|cfg| {
+                let title = if title.is_empty() {
+                    extract_host(&url).unwrap_or_else(|| "Custom list".to_string())
+                } else {
+                    title.to_string()
+                };
+                let id = lists::make_id(&title, &cfg.subscriptions);
+                cfg.subscriptions.push(Subscription {
+                    id: id.clone(),
+                    title,
+                    url,
+                    enabled: true,
+                });
+                id
+            })
+            .ok_or_else(|| "failed to update config".to_string())?;
+        let _ = self.send_worker(WorkerCmd::UpdateLists { force: false });
+        Ok(id)
+    }
+
+    pub fn remove_subscription(&self, id: &str) -> Result<(), String> {
+        if !lists::is_safe_id(id) {
+            return Err("unknown filter list".to_string());
+        }
+        let found = self
+            .update_config(|cfg| {
+                let before = cfg.subscriptions.len();
+                cfg.subscriptions.retain(|s| s.id != id);
+                cfg.subscriptions.len() != before
+            })
+            .unwrap_or(false);
+        if !found {
+            return Err("unknown filter list".to_string());
+        }
+        let _ = fs::remove_file(lists::list_file(&self.inner.dir, id));
+        if let Ok(mut meta) = self.inner.meta.lock() {
+            meta.remove(id);
+            let _ = lists::save_meta(&self.inner.dir, &meta);
+        }
+        self.trigger_rebuild();
+        Ok(())
+    }
+
+    // ---- Custom rules / picker rules -----------------------------------
+
+    pub fn custom_rules(&self) -> String {
+        read_file_capped(
+            &self.inner.dir.join("custom-rules.txt"),
+            MAX_CUSTOM_RULES_BYTES,
+        )
+        .unwrap_or_default()
+    }
+
+    pub fn save_custom_rules(&self, text: &str) -> Result<(), String> {
+        if text.len() > MAX_CUSTOM_RULES_BYTES {
+            return Err("custom rules exceed the 1 MB limit".to_string());
+        }
+        let lines = text.lines().count();
+        if lines > MAX_CUSTOM_RULES_LINES {
+            return Err(format!(
+                "custom rules exceed the {MAX_CUSTOM_RULES_LINES} line limit"
+            ));
+        }
+        if self.inner.persist {
+            write_atomic(&self.inner.dir.join("custom-rules.txt"), text.as_bytes())
+                .map_err(|e| format!("save failed: {e}"))?;
+        }
+        self.trigger_rebuild();
+        Ok(())
+    }
+
+    pub fn site_rules(&self) -> Vec<SiteRule> {
+        load_site_rules(&self.inner.dir)
+    }
+
+    pub fn add_site_rule(&self, host: &str, selector: &str) -> Result<SiteRule, String> {
+        let host = host.trim().to_lowercase();
+        if host.is_empty()
+            || host.len() > 253
+            || host.contains('/')
+            || host.contains(' ')
+            || host.contains('#')
+        {
+            return Err("invalid host".to_string());
+        }
+        let selector = validate_selector(selector)?;
+        let mut rules = self.site_rules();
+        if rules
+            .iter()
+            .any(|r| r.host == host && r.selector == selector)
+        {
+            return Ok(SiteRule { host, selector });
+        }
+        if rules.len() >= MAX_SITE_RULES {
+            return Err("site rule limit reached".to_string());
+        }
+        let rule = SiteRule {
+            host: host.clone(),
+            selector,
+        };
+        rules.push(rule.clone());
+        if self.inner.persist {
+            save_site_rules(&self.inner.dir, &rules)?;
+        }
+        self.trigger_rebuild();
+        Ok(rule)
+    }
+
+    pub fn remove_site_rule(&self, host: &str, selector: &str) -> Result<(), String> {
+        let host = host.trim().to_lowercase();
+        let mut rules = self.site_rules();
+        let before = rules.len();
+        rules.retain(|r| !(r.host == host && r.selector == selector));
+        if rules.len() == before {
+            return Err("rule not found".to_string());
+        }
+        if self.inner.persist {
+            save_site_rules(&self.inner.dir, &rules)?;
+        }
+        self.trigger_rebuild();
+        Ok(())
+    }
+
+    // ---- State for UI ---------------------------------------------------
+
+    pub fn state_json(&self) -> Value {
+        let cfg = self.load_config();
+        let meta = self
+            .inner
+            .meta
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let subscriptions: Vec<Value> = cfg
+            .subscriptions
+            .iter()
+            .map(|sub| {
+                let m = meta.get(&sub.id);
+                json!({
+                    "id": sub.id,
+                    "title": sub.title,
+                    "url": sub.url,
+                    "enabled": sub.enabled,
+                    "rules": m.map(|m| m.rules).unwrap_or(0),
+                    "last_updated": m.and_then(|m| m.updated_at),
+                    "error": m.and_then(|m| m.error.clone()),
+                })
+            })
+            .collect();
+        let site_rules = self.site_rules();
+        json!({
+            "global_enabled": cfg.global_enabled,
+            "features": cfg.features,
+            "allowlist": cfg.allowlist,
+            "rules": self.rules_count(),
+            "subscriptions": subscriptions,
+            "lists_auto_update": cfg.lists_auto_update,
+            "lists_update_interval_hours": cfg.lists_update_interval_hours,
+            "custom_rules": self.custom_rules(),
+            "site_rules": site_rules,
+            "updating": self.is_updating(),
+            "log": self.recent_log_json(MAX_LOG_LIMIT),
+        })
     }
 }
 
-/// Zero-allocation host slice extractor for already-lowercased URLs.
-fn extract_host_slice(lower_url: &str) -> Option<&str> {
-    let rest = lower_url
-        .split_once("://")
-        .map(|(_, after)| after)
-        .unwrap_or(lower_url);
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port.split(']').next()?.trim_start_matches('[')
-    } else {
-        host_port.split(':').next()?
+fn site_allowed(cfg: &GShieldConfig, page_url: &str) -> bool {
+    if !cfg.global_enabled {
+        return false;
+    }
+    let Some(host) = extract_host(page_url) else {
+        return true;
     };
-    let clean = host.trim();
-    (!clean.is_empty()).then_some(clean)
+    !host_matches_list(&host, &cfg.allowlist)
 }
 
-fn host_matches_set(host: &str, set: &HashSet<String>) -> bool {
-    let mut current = host;
-    loop {
-        if set.contains(current) {
-            return true;
-        }
-        match current.split_once('.') {
-            Some((_, rest)) => current = rest,
-            None => return false,
-        }
-    }
-}
+const CUSTOM_RULES_STARTER: &str = "! G-Shield custom filter rules — standard Adblock Plus / uBlock syntax\n\
+!\n\
+!   ||domain^                       block requests to domain and subdomains\n\
+!   ||domain^$script,image          restrict to resource types\n\
+!   ||domain^$third-party           only when requested cross-site\n\
+!   ||domain^$domain=a.com|~b.com   only on pages matching the domain list\n\
+!   @@||domain^                     exception: never block\n\
+!   ||domain^$redirect=noop.js      serve a harmless stub instead of blocking\n\
+!   ||domain^$removeparam=utm_source strip a query parameter\n\
+!   ##.ad-banner                    hide elements (cosmetic)\n\
+!   example.com##.ad-banner         site-specific cosmetic rule\n\
+!   example.com##+js(set-constant, canRunAds, false)   scriptlet\n\
+!\n\
+! Lines starting with `!` are comments. Rules can also be edited from\n\
+! Settings -> G-Shield -> Custom rules. Limit: 1 MB / 20000 lines.\n";
 
-/// Dot-boundary suffix match of `host` against a single `domain` — the
-/// single-rule equivalent of `host_matches_set` (`sub.example.com` matches
-/// `example.com`; `evilexample.com` does not).
-fn host_matches_domain(host: &str, domain: &str) -> bool {
-    host == domain
-        || host
-            .strip_suffix(domain)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
-
-/// `host_matches_domain` across a whole restriction list.
-fn host_matches_any(host: &str, domains: &[String]) -> bool {
-    domains.iter().any(|d| host_matches_domain(host, d))
-}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Builds an engine purely from filter-rule text — no files, no network,
-    /// none of the built-in defaults.
-    fn engine_from_rules(rules: &str) -> GShieldEngine {
-        let mut state = GShieldState {
-            global_enabled: true,
-            ..Default::default()
-        };
-        parse_filter_rules(rules, &mut state);
-        GShieldEngine::from_parts(state)
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gshield-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn test_engine(name: &str, cfg: GShieldConfig, rules: &str) -> GShieldEngine {
+        let dir = temp_dir(name);
+        let resources = Arc::new(resources::builtin_resources());
+        let sources = vec![RuleSource {
+            name: "Test rules".to_string(),
+            list_id: None,
+            text: rules.to_string(),
+        }];
+        let built = build_engine(&sources, &resources);
+        let inner = Arc::new(GShieldInner {
+            dir,
+            persist: false,
+            config: RwLock::new(cfg),
+            engine: RwLock::new(built.engine),
+            resources,
+            source_names: RwLock::new(vec!["Test rules".to_string()]),
+            rules_count: AtomicUsize::new(built.rules_count),
+            meta: Mutex::new(ListMetaMap::new()),
+            log: Mutex::new(BlockLog::new()),
+            worker_tx: Mutex::new(None),
+            updating: AtomicBool::new(false),
+        });
+        GShieldEngine { inner }
     }
 
     #[test]
-    fn host_matches_set_dot_boundary() {
-        let set: HashSet<String> = ["doubleclick.net".to_string()].into_iter().collect();
-        // Exact match.
-        assert!(host_matches_set("doubleclick.net", &set));
-        // Subdomain match.
-        assert!(host_matches_set("ads.doubleclick.net", &set));
-        // Fake suffix must NOT match.
-        assert!(!host_matches_set("evildoubleclick.net", &set));
-        // The domain as a prefix of another host must NOT match.
-        assert!(!host_matches_set("doubleclick.net.evil.com", &set));
-    }
-
-    #[test]
-    fn host_matches_domain_dot_boundary() {
-        assert!(host_matches_domain("tracker.net", "tracker.net"));
-        assert!(host_matches_domain("a.b.tracker.net", "tracker.net"));
-        assert!(!host_matches_domain("xtracker.net", "tracker.net"));
-    }
-
-    #[test]
-    fn parse_skips_headers_comments_and_lowercases() {
-        let e = engine_from_rules("[Adblock Plus]\n! a comment\n||Ads.Example.COM^\n");
-        let g = e.state.read().unwrap();
-        assert_eq!(g.blocked_domains.len(), 1);
-        assert!(g.blocked_domains.contains("ads.example.com"));
-    }
-
-    #[test]
-    fn parse_exception_rules() {
-        let e = engine_from_rules("@@||Allowed.COM^\n");
-        let g = e.state.read().unwrap();
-        assert!(g.exception_domains.contains("allowed.com"));
-        assert!(g.blocked_domains.is_empty());
-    }
-
-    #[test]
-    fn parse_domain_restricted_rule() {
-        let e = engine_from_rules("||Tracker.net^$domain=SiteA.com|~bad.sitea.com\n");
-        let g = e.state.read().unwrap();
-        // Must NOT become a global block of tracker.net.
-        assert!(g.blocked_domains.is_empty());
-        assert_eq!(g.restricted_domains.len(), 1);
-        let r = &g.restricted_domains[0];
-        assert_eq!(r.domain, "tracker.net");
-        assert_eq!(r.restriction.includes, vec!["sitea.com".to_string()]);
-        assert_eq!(r.restriction.excludes, vec!["bad.sitea.com".to_string()]);
-    }
-
-    #[test]
-    fn parse_unknown_options_fall_back_to_base_rule() {
-        let e = engine_from_rules("||optioned.net^$third-party\n/banner/$script\n");
-        let g = e.state.read().unwrap();
-        assert!(g.blocked_domains.contains("optioned.net"));
-        assert!(g.blocked_patterns.contains(&"/banner/".to_string()));
-        assert!(g.restricted_domains.is_empty());
-        assert!(g.restricted_patterns.is_empty());
-    }
-
-    #[test]
-    fn parse_rejects_unmatchable_rules() {
-        let e = engine_from_rules(
-            "|http://ads.\n\
-             example.com#@#.ad\n\
-             example.com##.ad\n\
-             ||wild*card.com^\n\
-             ||pi|pe.com^\n",
+    fn extract_host_parses_urls() {
+        assert_eq!(
+            extract_host("https://www.Example.com:8443/path?q=1"),
+            Some("www.example.com".to_string())
         );
-        let g = e.state.read().unwrap();
-        assert!(g.blocked_domains.is_empty());
-        assert!(g.blocked_patterns.is_empty());
-        assert!(g.exception_domains.is_empty());
+        assert_eq!(extract_host("file:///C:/x"), None);
+        assert_eq!(
+            extract_host("https://user@host.com/x"),
+            Some("host.com".to_string())
+        );
+        assert_eq!(extract_host(""), None);
     }
 
     #[test]
-    fn domain_restricted_rule_blocks_only_on_matching_pages() {
-        let e = engine_from_rules("||tracker.net^$domain=SiteA.com\n");
-        // Listed page host (and subdomains) → blocked.
-        assert!(e.should_block("https://tracker.net/x", "https://sitea.com/"));
-        assert!(e.should_block("https://tracker.net/x", "https://sub.sitea.com/"));
-        // Subdomains of the blocked host too.
-        assert!(e.should_block("https://cdn.tracker.net/x", "https://sitea.com/"));
-        // Unlisted page hosts → NOT blocked (no global over-blocking).
-        assert!(!e.should_block("https://tracker.net/x", "https://other.com/"));
-        assert!(!e.should_block("https://tracker.net/x", "https://sitea.com.evil.net/"));
+    fn blocks_network_with_type_and_exception() {
+        let cfg = GShieldConfig::default();
+        let engine = test_engine(
+            "net",
+            cfg,
+            "||ads.example.com^$script\n@@||ads.example.com/allowed.js$script,domain=good.example\n||pagead2.googlesyndication.com^\n",
+        );
+        let res = engine.check_request(
+            "https://ads.example.com/ad.js",
+            "https://example.com/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Block);
+        assert_eq!(
+            res.matched_rule.as_deref(),
+            Some("||ads.example.com^$script")
+        );
+        assert_eq!(res.matched_source.as_deref(), Some("Test rules"));
+
+        // Same URL as an image is not matched by the $script rule.
+        let res = engine.check_request(
+            "https://ads.example.com/ad.js",
+            "https://example.com/",
+            "image",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Allow);
+
+        // Exception applies only on good.example.
+        let res = engine.check_request(
+            "https://ads.example.com/allowed.js",
+            "https://good.example/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Allow);
+        let res = engine.check_request(
+            "https://ads.example.com/allowed.js",
+            "https://other.example/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Block);
+
+        let res = engine.check_request(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://news.example/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Block);
     }
 
     #[test]
-    fn domain_restriction_negation_excludes_pages() {
-        let e = engine_from_rules("||tracker.net^$domain=sitea.com|~bad.sitea.com\n");
-        assert!(e.should_block("https://tracker.net/x", "https://good.sitea.com/"));
-        assert!(!e.should_block("https://tracker.net/x", "https://bad.sitea.com/"));
-        assert!(!e.should_block("https://tracker.net/x", "https://sub.bad.sitea.com/"));
-    }
-
-    #[test]
-    fn negation_only_domain_option_applies_everywhere_else() {
-        let e = engine_from_rules("||tracker.net^$domain=~private.com\n");
-        assert!(e.should_block("https://tracker.net/x", "https://anywhere.com/"));
-        assert!(!e.should_block("https://tracker.net/x", "https://private.com/"));
-        assert!(!e.should_block("https://tracker.net/x", "https://sub.private.com/"));
-    }
-
-    #[test]
-    fn restricted_pattern_blocks_only_on_matching_pages() {
-        let e = engine_from_rules("/trackerpixel/$domain=siteb.com\n");
-        assert!(e.should_block(
-            "https://cdn.example.com/img/trackerpixel/a.gif",
-            "https://siteb.com/"
-        ));
-        assert!(e.should_block(
-            "https://cdn.example.com/img/trackerpixel/a.gif",
-            "https://sub.siteb.com/"
-        ));
-        assert!(!e.should_block(
-            "https://cdn.example.com/img/trackerpixel/a.gif",
-            "https://elsewhere.com/"
-        ));
-    }
-
-    #[test]
-    fn exception_set_bypasses_domain_and_pattern_blocking() {
-        // Same host in both the block and exception sets (as real EasyLists
-        // do): the exception wins.
-        let e = engine_from_rules("||blocked.com^\n@@||blocked.com^\n/pagead/\n");
-        assert!(!e.should_block("https://blocked.com/x", "https://page.com/"));
-        // Exceptions cover subdomains of the whitelisted host.
-        let e2 = engine_from_rules("||cdn.allowed.com^\n@@||allowed.com^\n");
-        assert!(!e2.should_block("https://cdn.allowed.com/x", "https://page.com/"));
-        // Exceptions also beat substring patterns.
-        let e3 = engine_from_rules("/pagead/\n@@||blocked.com^\n");
-        assert!(!e3.should_block("https://blocked.com/pagead/x", "https://page.com/"));
-        // Control: without the exception, the pattern still blocks.
-        assert!(e.should_block("https://other.com/pagead/x", "https://page.com/"));
-    }
-
-    #[test]
-    fn site_allowlist_behavior_unchanged() {
-        let mut state = GShieldState {
-            global_enabled: true,
-            ..Default::default()
-        };
-        state.blocked_domains.insert("doubleclick.net".to_string());
-        state.allowlist.insert("trusted.com".to_string());
-        let e = GShieldEngine::from_parts(state);
-        assert!(!e.should_block("https://doubleclick.net/x", "https://trusted.com/"));
-        assert!(!e.should_block("https://doubleclick.net/x", "https://sub.trusted.com/"));
-        assert!(e.should_block("https://doubleclick.net/x", "https://news.com/"));
-    }
-
-    #[test]
-    fn rule_caps_are_enforced() {
-        let mut rules = String::new();
-        for i in 0..(MAX_BLOCKED_DOMAINS + 10) {
-            rules.push_str(&format!("||cap{i}.example.com^\n"));
+    fn redirect_and_toggle() {
+        let cfg = GShieldConfig::default();
+        let engine = test_engine(
+            "redirect",
+            cfg,
+            "||tracker.example.com/redir.js$script,redirect=noop.js\n",
+        );
+        let res = engine.check_request(
+            "https://tracker.example.com/redir.js",
+            "https://example.com/",
+            "script",
+            "get",
+        );
+        match &res.action {
+            LookupAction::Redirect { content_type, body } => {
+                assert!(
+                    content_type.contains("javascript"),
+                    "content_type={content_type}"
+                );
+                assert!(!body.is_empty());
+            }
+            other => panic!("expected redirect, got {other:?}"),
         }
-        let mut state = GShieldState::default();
-        parse_filter_rules(&rules, &mut state);
-        assert_eq!(state.blocked_domains.len(), MAX_BLOCKED_DOMAINS);
-        assert!(state.restricted_domains.is_empty());
 
-        let mut rules = String::new();
-        for i in 0..(MAX_BLOCKED_PATTERNS + 10) {
-            rules.push_str(&format!("/cappattern{i}/\n"));
-        }
-        let mut state = GShieldState::default();
-        parse_filter_rules(&rules, &mut state);
-        assert_eq!(state.blocked_patterns.len(), MAX_BLOCKED_PATTERNS);
-        assert!(state.restricted_patterns.is_empty());
+        assert!(engine.set_feature("redirect", false));
+        let res = engine.check_request(
+            "https://tracker.example.com/redir.js",
+            "https://example.com/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Block);
+        // Restore for subsequent assertions.
+        assert!(engine.set_feature("redirect", true));
+    }
+
+    #[test]
+    fn removeparam_rewrites_only_when_enabled() {
+        let cfg = GShieldConfig::default();
+        let engine = test_engine(
+            "removeparam",
+            cfg,
+            "||shop.example.com^$removeparam=utm_source\n",
+        );
+        assert_eq!(
+            engine
+                .rewrite_url("https://shop.example.com/page?utm_source=x&keep=1")
+                .as_deref(),
+            Some("https://shop.example.com/page?keep=1")
+        );
+        assert_eq!(
+            engine.rewrite_url("https://shop.example.com/page?keep=1"),
+            None
+        );
+        assert!(engine.set_feature("removeparam", false));
+        assert_eq!(
+            engine.rewrite_url("https://shop.example.com/page?utm_source=x&keep=1"),
+            None
+        );
+    }
+
+    #[test]
+    fn global_and_site_allowlist() {
+        let cfg = GShieldConfig::default();
+        let engine = test_engine("allow", cfg, "||ads.example.com^\n");
+        assert!(engine.is_site_enabled("https://example.com/"));
+        let enabled = engine.toggle_site("https://example.com/page");
+        assert!(!enabled);
+        assert!(!engine.is_site_enabled("https://example.com/"));
+        assert!(!engine.is_site_enabled("https://sub.example.com/"));
+        assert!(engine.is_site_enabled("https://notexample.com/"));
+        // Allowlisted page: requests allowed.
+        let res = engine.check_request(
+            "https://ads.example.com/x",
+            "https://example.com/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Allow);
+        // Other pages still blocked.
+        let res = engine.check_request(
+            "https://ads.example.com/x",
+            "https://elsewhere.com/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Block);
+        // Toggle back.
+        assert!(engine.toggle_site("https://example.com/"));
+        assert!(engine.is_site_enabled("https://example.com/"));
+        // Global off disables everything.
+        assert!(!engine.toggle_global());
+        let res = engine.check_request(
+            "https://ads.example.com/x",
+            "https://elsewhere.com/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Allow);
+    }
+
+    #[test]
+    fn cosmetic_payload_and_scriptlets() {
+        let cfg = GShieldConfig::default();
+        let engine = test_engine(
+            "cosmetic",
+            cfg,
+            "example.com##.ad-banner\nexample.com##+js(set-constant, canRunAds, false)\n##.generic-ad\n",
+        );
+        let payload = engine.cosmetic_payload("https://example.com/page");
+        assert!(payload.selectors.iter().any(|s| s == ".ad-banner"));
+        assert!(payload.scriptlets.contains("setConstant"));
+        // Generic rule is matched via classes/ids.
+        let generic =
+            engine.generic_selectors("https://example.com/page", &["generic-ad".to_string()], &[]);
+        assert!(generic.iter().any(|s| s == ".generic-ad"));
+        // Disabling cosmetic suppresses selectors.
+        assert!(engine.set_feature("cosmetic", false));
+        let payload = engine.cosmetic_payload("https://example.com/page");
+        assert!(payload.selectors.is_empty());
+        assert!(payload.scriptlets.contains("setConstant"));
+        assert!(engine.set_feature("scriptlets", false));
+        let payload = engine.cosmetic_payload("https://example.com/page");
+        assert!(payload.scriptlets.is_empty());
+    }
+
+    #[test]
+    fn config_v1_migration() {
+        let dir = temp_dir("cfg");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{"global_enabled":false,"allowlist":["Example.com","example.com","a.test"]}"#,
+        )
+        .unwrap();
+        let (cfg, needs_write) = load_config_file(&path);
+        assert!(needs_write);
+        assert!(!cfg.global_enabled);
+        assert_eq!(
+            cfg.allowlist,
+            vec!["a.test".to_string(), "example.com".to_string()]
+        );
+        assert!(cfg.features.network);
+        assert!(cfg.features.redirect);
+        assert!(
+            cfg.subscriptions
+                .iter()
+                .any(|s| s.id == "easylist" && s.enabled)
+        );
+        assert!(
+            cfg.subscriptions
+                .iter()
+                .any(|s| s.id == "easyprivacy" && s.enabled)
+        );
+        assert!(
+            cfg.subscriptions
+                .iter()
+                .any(|s| s.id == "easylist-cookie" && !s.enabled)
+        );
+
+        // Writing v2 then re-reading reports no migration needed.
+        fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        let (cfg2, needs_write2) = load_config_file(&path);
+        assert!(!needs_write2);
+        assert_eq!(cfg2.allowlist, cfg.allowlist);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_missing_uses_defaults() {
+        let (cfg, needs_write) =
+            load_config_file(Path::new("definitely-missing-gshield-config.json"));
+        assert!(!needs_write);
+        assert!(cfg.global_enabled);
+        assert_eq!(cfg.subscriptions.len(), 5);
+    }
+
+    #[test]
+    fn log_records_and_clears() {
+        let engine = test_engine("log", GShieldConfig::default(), "||ads.example.com^\n");
+        let res = engine.check_request(
+            "https://ads.example.com/ad.js",
+            "https://example.com/",
+            "script",
+            "get",
+        );
+        engine.log_block(
+            3,
+            "https://example.com/",
+            "https://ads.example.com/ad.js",
+            "script",
+            &res,
+        );
+        let entries = engine.recent_log_json(10);
+        let arr = entries.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["page_host"], "example.com");
+        assert_eq!(arr[0]["action"], "blocked");
+        assert_eq!(arr[0]["source"], "Test rules");
+        engine.clear_log();
+        assert!(engine.recent_log_json(10).as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn site_rules_validate_and_rebuild() {
+        let dir = temp_dir("siterules");
+        let cfg = GShieldConfig::default();
+        let resources = Arc::new(resources::builtin_resources());
+        let built = build_engine(&[], &resources);
+        let inner = Arc::new(GShieldInner {
+            dir: dir.clone(),
+            persist: true,
+            config: RwLock::new(cfg),
+            engine: RwLock::new(built.engine),
+            resources,
+            source_names: RwLock::new(Vec::new()),
+            rules_count: AtomicUsize::new(built.rules_count),
+            meta: Mutex::new(ListMetaMap::new()),
+            log: Mutex::new(BlockLog::new()),
+            worker_tx: Mutex::new(None),
+            updating: AtomicBool::new(false),
+        });
+        let engine = GShieldEngine { inner };
+        assert!(engine.add_site_rule("example.com", ".ad-box").is_ok());
+        // Duplicate is idempotent.
+        assert!(engine.add_site_rule("example.com", ".ad-box").is_ok());
+        assert_eq!(engine.site_rules().len(), 1);
+        // Dangerous selectors rejected.
+        assert!(
+            engine
+                .add_site_rule("example.com", "a{display:none}")
+                .is_err()
+        );
+        assert!(engine.add_site_rule("example.com", "a@import").is_err());
+        // Picker rule becomes a cosmetic selector for that host.
+        let payload = engine.cosmetic_payload("https://example.com/");
+        assert!(payload.selectors.iter().any(|s| s == ".ad-box"));
+        assert!(engine.remove_site_rule("example.com", ".ad-box").is_ok());
+        assert!(engine.site_rules().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn custom_rules_save_and_apply() {
+        let dir = temp_dir("custom");
+        let cfg = GShieldConfig::default();
+        let resources = Arc::new(resources::builtin_resources());
+        let built = build_engine(&[], &resources);
+        let inner = Arc::new(GShieldInner {
+            dir: dir.clone(),
+            persist: true,
+            config: RwLock::new(cfg),
+            engine: RwLock::new(built.engine),
+            resources,
+            source_names: RwLock::new(Vec::new()),
+            rules_count: AtomicUsize::new(built.rules_count),
+            meta: Mutex::new(ListMetaMap::new()),
+            log: Mutex::new(BlockLog::new()),
+            worker_tx: Mutex::new(None),
+            updating: AtomicBool::new(false),
+        });
+        let engine = GShieldEngine { inner };
+        engine.save_custom_rules("||custom-ads.example^\n").unwrap();
+        assert!(engine.custom_rules().contains("custom-ads.example"));
+        let res = engine.check_request(
+            "https://custom-ads.example/x.js",
+            "https://example.org/",
+            "script",
+            "get",
+        );
+        assert_eq!(res.action, LookupAction::Block);
+        assert!(
+            engine
+                .save_custom_rules(&"x".repeat(MAX_CUSTOM_RULES_BYTES + 1))
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn state_json_exposes_settings() {
+        let engine = test_engine("state", GShieldConfig::default(), "||ads.example.com^\n");
+        let state = engine.state_json();
+        assert_eq!(state["global_enabled"], true);
+        assert_eq!(state["features"]["network"], true);
+        assert_eq!(state["features"]["redirect"], true);
+        assert_eq!(state["subscriptions"].as_array().unwrap().len(), 5);
+        assert!(state["log"].is_array());
     }
 }
