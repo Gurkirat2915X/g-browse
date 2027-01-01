@@ -44,6 +44,104 @@ const ISLAND_POPUP_WIDTH: f64 = 324.0;
 const ISLAND_POPUP_HEIGHT: f64 = 166.0;
 const PERMISSION_POPUP_WIDTH: f64 = 384.0;
 const PERMISSION_POPUP_HEIGHT: f64 = 212.0;
+const SITE_MENU_POPUP_WIDTH: f64 = 368.0;
+const SITE_MENU_POPUP_HEIGHT: f64 = 380.0;
+/// Time the popup CLOSE animation takes before the WebView is hidden.
+/// Keep in sync with `--motion-popup-close` in motion.css.
+const POPUP_CLOSE_ANIM_MS: u64 = 150;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKind {
+    GShield,
+    Downloads,
+    Island,
+    SiteMenu,
+    Permission,
+}
+
+fn site_menu_popup_rect(window_width: f64, toolbar_height: f64, anchor_left: f64) -> Rect {
+    let max_x = (window_width - SITE_MENU_POPUP_WIDTH - 8.0).max(8.0);
+    let x = (anchor_left - 16.0).clamp(8.0, max_x);
+    Rect {
+        position: LogicalPosition::new(x, toolbar_height + 4.0).into(),
+        size: LogicalSize::new(SITE_MENU_POPUP_WIDTH, SITE_MENU_POPUP_HEIGHT).into(),
+    }
+}
+
+fn schedule_popup_hide(
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    kind: PopupKind,
+    token: u64,
+) {
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(POPUP_CLOSE_ANIM_MS));
+        let _ = proxy.send_event(UserEvent::PopupHide { kind, token });
+    });
+}
+
+fn site_menu_payload(
+    manager: &TabManager,
+    storage: &Storage,
+    home_file_url: &str,
+    settings_file_url: &str,
+    incognito: bool,
+) -> Option<(String, Value)> {
+    let active = manager.active_tab()?;
+    if is_home_url(&active.url, home_file_url) || is_settings_url(&active.url, settings_file_url) {
+        return None;
+    }
+    let origin = permissions::parse_origin(&active.url)?;
+    let host = permissions::host_from_origin(&origin);
+    let secure = origin.starts_with("https://");
+    let payload = serde_json::json!({
+        "origin": origin,
+        "host": host,
+        "secure": secure,
+        "incognito": incognito,
+        "permissions": storage.origin_permissions_json(&origin),
+    });
+    Some((origin, payload))
+}
+
+/// Pushes the current active site's permission list into the site menu popup.
+/// Returns the active origin, or None when the active page has no web origin.
+fn push_site_menu(
+    popup: &WebView,
+    manager: &TabManager,
+    storage: &Storage,
+    home_file_url: &str,
+    settings_file_url: &str,
+    incognito: bool,
+) -> Option<String> {
+    let (origin, payload) = site_menu_payload(
+        manager,
+        storage,
+        home_file_url,
+        settings_file_url,
+        incognito,
+    )?;
+    let encoded = serde_json::to_string(&payload).ok()?;
+    let _ = popup.evaluate_script(&format!(
+        "window.__gbrowseSetSiteMenu && window.__gbrowseSetSiteMenu({encoded});"
+    ));
+    Some(origin)
+}
+
+fn push_settings_section(manager: &TabManager, settings_file_url: &str, section: &str) {
+    if let Ok(section_json) = serde_json::to_string(section) {
+        let script = format!(
+            "window.__gbrowseSetSettingsSection && window.__gbrowseSetSettingsSection({section_json});"
+        );
+        for tab in &manager.tabs {
+            if is_settings_url(&tab.url, settings_file_url)
+                && let Some(wv) = &tab.webview
+            {
+                let _ = wv.evaluate_script(&script);
+            }
+        }
+    }
+}
 
 fn permission_popup_rect(_window_width: f64, toolbar_height: f64) -> Rect {
     Rect {
@@ -140,6 +238,10 @@ pub enum UserEvent {
     },
     OpenInNewTab(String),
     PermissionRequested,
+    PopupHide {
+        kind: PopupKind,
+        token: u64,
+    },
     DownloadStarted {
         id: u64,
         path: PathBuf,
@@ -701,6 +803,30 @@ fn main() -> wry::Result<()> {
     let mut permission_popup_open = false;
     let mut shown_permission_id: Option<u64> = None;
 
+    // Site controls popover (lock / globe in the URL bar)
+    let site_menu_proxy = proxy.clone();
+    let site_menu_builder = tabs::with_system_theme(WebViewBuilder::new(), incognito);
+    let site_menu_builder = if incognito {
+        site_menu_builder.with_initialization_script("window.__gbrowseInitialIncognito = true;")
+    } else {
+        site_menu_builder
+    };
+    let site_menu_popup = tabs::debug_port_builder(site_menu_builder, "GBROWSE_SHELL_DEBUG_PORT")
+        .with_html(include_str!("../ui/dist/site-menu.html"))
+        .with_bounds(site_menu_popup_rect(
+            initial_size.width,
+            current_toolbar_height,
+            300.0,
+        ))
+        .with_ipc_handler(move |req| {
+            let _ = site_menu_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+        })
+        .build_as_child(&window)?;
+    let _ = site_menu_popup.set_visible(false);
+    let mut site_menu_popup_open = false;
+    let mut site_menu_anchor_left: f64 = 300.0;
+    let mut pending_settings_section: Option<&'static str> = None;
+
     // Floating media controls popup overlay
     let island_popup_proxy = proxy.clone();
     let island_popup = tabs::debug_port_builder(
@@ -781,6 +907,11 @@ fn main() -> wry::Result<()> {
     let mut last_popup_closed: Option<(&'static str, Instant)> = None;
     let mut audio_stack: Vec<u64> = Vec::new();
     let mut last_audio_tab_id: Option<u64> = None;
+    let mut gshield_close_token: u64 = 0;
+    let mut downloads_close_token: u64 = 0;
+    let mut island_close_token: u64 = 0;
+    let mut site_menu_close_token: u64 = 0;
+    let mut permission_close_token: u64 = 0;
 
     // Shared persistent profile context (stores cookies, localStorage, IndexedDB)
     let data_dir = profile_dir();
@@ -894,7 +1025,8 @@ fn main() -> wry::Result<()> {
                             tb_height: f64,
                             gb_open: bool,
                             dl_open: bool,
-                            perm_open: bool| {
+                            perm_open: bool,
+                            site_open: bool| {
             let sz = window_logical();
             let _ = toolbar.set_bounds(toolbar_rect(sz.width, tb_height));
             manager.resize_active(sz.width, sz.height, tb_height);
@@ -911,9 +1043,20 @@ fn main() -> wry::Result<()> {
                 let _ = permission_popup.set_bounds(permission_popup_rect(sz.width, tb_height));
                 tabs::bring_to_front(&permission_popup);
             }
+            if site_open {
+                let _ = site_menu_popup.set_bounds(site_menu_popup_rect(
+                    sz.width,
+                    tb_height,
+                    site_menu_anchor_left,
+                ));
+                tabs::bring_to_front(&site_menu_popup);
+            }
         };
 
-        let close_popups = |gshield_open: &mut bool, dl_open: &mut bool| {
+        let close_popups = |gshield_open: &mut bool,
+                            dl_open: &mut bool,
+                            island_open: &mut bool,
+                            site_open: &mut bool| {
             if *gshield_open {
                 *gshield_open = false;
                 let _ = gshield_popup.set_visible(false);
@@ -922,8 +1065,139 @@ fn main() -> wry::Result<()> {
                 *dl_open = false;
                 let _ = downloads_popup.set_visible(false);
             }
+            if *island_open {
+                *island_open = false;
+            }
             let _ = island_popup.set_visible(false);
+            if *site_open {
+                *site_open = false;
+                let _ = site_menu_popup.set_visible(false);
+            }
         };
+
+        // ---- Shared popup enter/exit animation coordination ----------------
+        macro_rules! show_popup_anim {
+            ($wv:expr) => {{
+                let _ = $wv.evaluate_script(
+                    "window.__gbrowsePopupOpen && window.__gbrowsePopupOpen();",
+                );
+            }};
+        }
+
+        macro_rules! force_hide_gshield {
+            () => {{
+                gshield_close_token = gshield_close_token.wrapping_add(1);
+                gshield_popup_open = false;
+                let _ = gshield_popup.set_visible(false);
+            }};
+        }
+        macro_rules! force_hide_downloads {
+            () => {{
+                downloads_close_token = downloads_close_token.wrapping_add(1);
+                downloads_popup_open = false;
+                let _ = downloads_popup.set_visible(false);
+            }};
+        }
+        macro_rules! force_hide_island {
+            () => {{
+                island_close_token = island_close_token.wrapping_add(1);
+                island_popup_open = false;
+                let _ = island_popup.set_visible(false);
+            }};
+        }
+        macro_rules! force_hide_site_menu {
+            () => {{
+                site_menu_close_token = site_menu_close_token.wrapping_add(1);
+                site_menu_popup_open = false;
+                let _ = site_menu_popup.set_visible(false);
+                let _ = toolbar.evaluate_script(
+                    "window.__gbrowseSetSiteMenuOpen && window.__gbrowseSetSiteMenuOpen(false);",
+                );
+            }};
+        }
+
+        macro_rules! hide_gshield_popup {
+            () => {{
+                if gshield_popup_open {
+                    gshield_close_token = gshield_close_token.wrapping_add(1);
+                    let _ = gshield_popup.evaluate_script(
+                        "window.__gbrowsePopupClose && window.__gbrowsePopupClose();",
+                    );
+                    gshield_popup_open = false;
+                    schedule_popup_hide(&proxy, PopupKind::GShield, gshield_close_token);
+                }
+            }};
+        }
+        macro_rules! hide_downloads_popup {
+            () => {{
+                if downloads_popup_open {
+                    downloads_close_token = downloads_close_token.wrapping_add(1);
+                    let _ = downloads_popup.evaluate_script(
+                        "window.__gbrowsePopupClose && window.__gbrowsePopupClose();",
+                    );
+                    downloads_popup_open = false;
+                    schedule_popup_hide(&proxy, PopupKind::Downloads, downloads_close_token);
+                }
+            }};
+        }
+        macro_rules! hide_island_popup {
+            () => {{
+                if island_popup_open {
+                    island_close_token = island_close_token.wrapping_add(1);
+                    let _ = island_popup.evaluate_script(
+                        "window.__gbrowsePopupClose && window.__gbrowsePopupClose();",
+                    );
+                    island_popup_open = false;
+                    schedule_popup_hide(&proxy, PopupKind::Island, island_close_token);
+                }
+            }};
+        }
+        macro_rules! hide_site_menu {
+            () => {{
+                if site_menu_popup_open {
+                    site_menu_close_token = site_menu_close_token.wrapping_add(1);
+                    let _ = site_menu_popup.evaluate_script(
+                        "window.__gbrowsePopupClose && window.__gbrowsePopupClose();",
+                    );
+                    site_menu_popup_open = false;
+                    schedule_popup_hide(&proxy, PopupKind::SiteMenu, site_menu_close_token);
+                    let _ = toolbar.evaluate_script(
+                        "window.__gbrowseSetSiteMenuOpen && window.__gbrowseSetSiteMenuOpen(false);",
+                    );
+                }
+            }};
+        }
+        macro_rules! hide_permission_popup {
+            () => {{
+                if permission_popup_open {
+                    permission_close_token = permission_close_token.wrapping_add(1);
+                    let _ = permission_popup.evaluate_script(
+                        "window.__gbrowsePopupClose && window.__gbrowsePopupClose();",
+                    );
+                    permission_popup_open = false;
+                    schedule_popup_hide(&proxy, PopupKind::Permission, permission_close_token);
+                }
+            }};
+        }
+
+        macro_rules! refresh_site_menu {
+            () => {{
+                if site_menu_popup_open {
+                    let still_valid = push_site_menu(
+                        &site_menu_popup,
+                        &manager,
+                        &storage,
+                        &home_url,
+                        &settings_url,
+                        incognito,
+                    )
+                    .is_some();
+                    if !still_valid {
+                        hide_site_menu!();
+                    }
+                }
+            }};
+        }
 
         // Shows the permission prompt for the active tab's first queued
         // request, or hides it when there is nothing to answer.
@@ -933,6 +1207,8 @@ fn main() -> wry::Result<()> {
                 let next = active_id.and_then(|id| permission_broker.front_for_tab(id));
                 match next {
                     Some(info) => {
+                        // Prompt takes priority over the site controls popover.
+                        hide_site_menu!();
                         let changed =
                             !permission_popup_open || shown_permission_id != Some(info.id);
                         if changed {
@@ -945,16 +1221,15 @@ fn main() -> wry::Result<()> {
                             let sz = window_logical();
                             let _ = permission_popup
                                 .set_bounds(permission_popup_rect(sz.width, current_toolbar_height));
+                            permission_close_token = permission_close_token.wrapping_add(1);
                             let _ = permission_popup.set_visible(true);
                             permission_popup_open = true;
+                            show_popup_anim!(permission_popup);
                         }
                         tabs::bring_to_front(&permission_popup);
                     }
                     None => {
-                        if permission_popup_open {
-                            permission_popup_open = false;
-                            let _ = permission_popup.set_visible(false);
-                        }
+                        hide_permission_popup!();
                         shown_permission_id = None;
                     }
                 }
@@ -971,6 +1246,7 @@ fn main() -> wry::Result<()> {
         macro_rules! activate_and_sync {
             ($idx:expr, save: $save:expr, focus_url: $focus:expr) => {{
                 let idx = $idx;
+                hide_site_menu!();
                 let bounds = if is_fullscreen {
                     let phys = window.inner_size();
                     Rect {
@@ -1054,7 +1330,12 @@ fn main() -> wry::Result<()> {
                     } else {
                         (num.saturating_sub(1)).min(manager.tabs.len() - 1)
                     };
-                    close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
+                    close_popups(
+                        &mut gshield_popup_open,
+                        &mut downloads_popup_open,
+                        &mut island_popup_open,
+                        &mut site_menu_popup_open,
+                    );
                     activate_and_sync!(target, save: true, focus_url: false);
                 }
                 return;
@@ -1098,6 +1379,7 @@ fn main() -> wry::Result<()> {
                 }
             }
             "back" => {
+                hide_site_menu!();
                 if let Some(id) = manager.active_tab().map(|t| t.id) {
                     permission_broker.deny_tab(id);
                 }
@@ -1107,6 +1389,7 @@ fn main() -> wry::Result<()> {
                 refresh_permission_prompt!();
             }
             "forward" => {
+                hide_site_menu!();
                 if let Some(id) = manager.active_tab().map(|t| t.id) {
                     permission_broker.deny_tab(id);
                 }
@@ -1116,6 +1399,7 @@ fn main() -> wry::Result<()> {
                 refresh_permission_prompt!();
             }
             "reload" => {
+                hide_site_menu!();
                 if let Some(id) = manager.active_tab().map(|t| t.id) {
                     permission_broker.deny_tab(id);
                 }
@@ -1134,6 +1418,7 @@ fn main() -> wry::Result<()> {
                 sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
             }
             "home" => {
+                hide_site_menu!();
                 if let Some(id) = manager.active_tab().map(|t| t.id) {
                     permission_broker.deny_tab(id);
                 }
@@ -1249,7 +1534,12 @@ fn main() -> wry::Result<()> {
                 }
             }
             "open_settings" => {
-                close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
+                close_popups(
+                    &mut gshield_popup_open,
+                    &mut downloads_popup_open,
+                    &mut island_popup_open,
+                    &mut site_menu_popup_open,
+                );
                 let idx = if let Some(existing) = manager
                     .tabs
                     .iter()
@@ -1372,6 +1662,14 @@ fn main() -> wry::Result<()> {
                         ));
                         tabs::bring_to_front(&permission_popup);
                     }
+                    if site_menu_popup_open {
+                        let _ = site_menu_popup.set_bounds(site_menu_popup_rect(
+                            logical.width,
+                            current_toolbar_height,
+                            site_menu_anchor_left,
+                        ));
+                        tabs::bring_to_front(&site_menu_popup);
+                    }
                 }
                 if let Some(sp) = &splash {
                     let _ = sp.set_bounds(Rect {
@@ -1405,6 +1703,7 @@ fn main() -> wry::Result<()> {
                 match value.get("type").and_then(Value::as_str) {
                     Some("navigate") => {
                         if let Some(raw) = value.get("url").and_then(Value::as_str) {
+                            hide_site_menu!();
                             let target = normalize_url(raw, &home_url, &settings_url);
                             if let Some(id) = manager.active_tab().map(|t| t.id) {
                                 permission_broker.deny_tab(id);
@@ -1489,39 +1788,37 @@ fn main() -> wry::Result<()> {
                         );
                         if just_closed {
                             last_popup_closed = None;
+                        } else if gshield_popup_open {
+                            hide_gshield_popup!();
                         } else {
-                            gshield_popup_open = !gshield_popup_open;
-                            if gshield_popup_open {
-                                downloads_popup_open = false;
-                                island_popup_open = false;
-                                let _ = downloads_popup.set_visible(false);
-                                let _ = island_popup.set_visible(false);
-                                sync_toolbar(
-                                    &toolbar,
-                                    &gshield_popup,
-                                    &manager,
-                                    &storage,
-                                    &gshield,
-                                    &home_url,
-                                    &settings_url,
-                                );
-                                let sz = window_logical();
-                                let _ = gshield_popup
-                                    .set_bounds(gshield_popup_rect(sz.width, current_toolbar_height));
-                                let _ = gshield_popup.set_visible(true);
-                                tabs::bring_to_front(&gshield_popup);
-                                let _ = gshield_popup.focus();
-                            } else {
-                                let _ = gshield_popup.set_visible(false);
-                            }
+                            force_hide_downloads!();
+                            force_hide_island!();
+                            force_hide_site_menu!();
+                            sync_toolbar(
+                                &toolbar,
+                                &gshield_popup,
+                                &manager,
+                                &storage,
+                                &gshield,
+                                &home_url,
+                                &settings_url,
+                            );
+                            let sz = window_logical();
+                            let _ = gshield_popup
+                                .set_bounds(gshield_popup_rect(sz.width, current_toolbar_height));
+                            gshield_close_token = gshield_close_token.wrapping_add(1);
+                            gshield_popup_open = true;
+                            let _ = gshield_popup.set_visible(true);
+                            tabs::bring_to_front(&gshield_popup);
+                            let _ = gshield_popup.focus();
+                            show_popup_anim!(gshield_popup);
                         }
                     }
                     Some("gshield_popup_close") => {
                         if gshield_popup_open {
                             last_popup_closed = Some(("gshield", Instant::now()));
                         }
-                        gshield_popup_open = false;
-                        let _ = gshield_popup.set_visible(false);
+                        hide_gshield_popup!();
                     }
                     Some("downloads_popup_toggle") => {
                         let just_closed = matches!(
@@ -1530,33 +1827,31 @@ fn main() -> wry::Result<()> {
                         );
                         if just_closed {
                             last_popup_closed = None;
+                        } else if downloads_popup_open {
+                            hide_downloads_popup!();
                         } else {
-                            downloads_popup_open = !downloads_popup_open;
-                            if downloads_popup_open {
-                                gshield_popup_open = false;
-                                island_popup_open = false;
-                                let _ = gshield_popup.set_visible(false);
-                                let _ = island_popup.set_visible(false);
-                                sync_downloads(&toolbar, &downloads_popup, &download_manager);
-                                let sz = window_logical();
-                                let _ = downloads_popup.set_bounds(downloads_popup_rect(
-                                    sz.width,
-                                    current_toolbar_height,
-                                ));
-                                let _ = downloads_popup.set_visible(true);
-                                tabs::bring_to_front(&downloads_popup);
-                                let _ = downloads_popup.focus();
-                            } else {
-                                let _ = downloads_popup.set_visible(false);
-                            }
+                            force_hide_gshield!();
+                            force_hide_island!();
+                            force_hide_site_menu!();
+                            sync_downloads(&toolbar, &downloads_popup, &download_manager);
+                            let sz = window_logical();
+                            let _ = downloads_popup.set_bounds(downloads_popup_rect(
+                                sz.width,
+                                current_toolbar_height,
+                            ));
+                            downloads_close_token = downloads_close_token.wrapping_add(1);
+                            downloads_popup_open = true;
+                            let _ = downloads_popup.set_visible(true);
+                            tabs::bring_to_front(&downloads_popup);
+                            let _ = downloads_popup.focus();
+                            show_popup_anim!(downloads_popup);
                         }
                     }
                     Some("downloads_popup_close") => {
                         if downloads_popup_open {
                             last_popup_closed = Some(("downloads", Instant::now()));
                         }
-                        downloads_popup_open = false;
-                        let _ = downloads_popup.set_visible(false);
+                        hide_downloads_popup!();
                     }
                     Some("island_popup_toggle") => {
                         let just_closed = matches!(
@@ -1565,38 +1860,210 @@ fn main() -> wry::Result<()> {
                         );
                         if just_closed {
                             last_popup_closed = None;
+                        } else if island_popup_open {
+                            hide_island_popup!();
                         } else {
-                            island_popup_open = !island_popup_open;
-                            if island_popup_open {
-                                gshield_popup_open = false;
-                                downloads_popup_open = false;
-                                let _ = gshield_popup.set_visible(false);
-                                let _ = downloads_popup.set_visible(false);
-                                sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
-                                let sz = window_logical();
-                                let _ = island_popup
-                                    .set_bounds(island_popup_rect(sz.width, current_toolbar_height));
-                                let scale = window.scale_factor();
-                                tabs::set_webview_rounded_region(
-                                    &island_popup,
-                                    (ISLAND_POPUP_WIDTH * scale).round() as i32,
-                                    (ISLAND_POPUP_HEIGHT * scale).round() as i32,
-                                    (18.0 * scale).round() as i32,
-                                );
-                                let _ = island_popup.set_visible(true);
-                                tabs::bring_to_front(&island_popup);
-                                let _ = island_popup.focus();
-                            } else {
-                                let _ = island_popup.set_visible(false);
-                            }
+                            force_hide_gshield!();
+                            force_hide_downloads!();
+                            force_hide_site_menu!();
+                            sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
+                            let sz = window_logical();
+                            let _ = island_popup
+                                .set_bounds(island_popup_rect(sz.width, current_toolbar_height));
+                            let scale = window.scale_factor();
+                            tabs::set_webview_rounded_region(
+                                &island_popup,
+                                (ISLAND_POPUP_WIDTH * scale).round() as i32,
+                                (ISLAND_POPUP_HEIGHT * scale).round() as i32,
+                                (18.0 * scale).round() as i32,
+                            );
+                            island_close_token = island_close_token.wrapping_add(1);
+                            island_popup_open = true;
+                            let _ = island_popup.set_visible(true);
+                            tabs::bring_to_front(&island_popup);
+                            let _ = island_popup.focus();
+                            show_popup_anim!(island_popup);
                         }
                     }
                     Some("island_popup_close") => {
                         if island_popup_open {
                             last_popup_closed = Some(("island", Instant::now()));
                         }
-                        island_popup_open = false;
-                        let _ = island_popup.set_visible(false);
+                        hide_island_popup!();
+                    }
+                    Some("site_menu_toggle") => {
+                        let prompt_active = manager
+                            .active_tab()
+                            .map(|t| t.id)
+                            .and_then(|id| permission_broker.front_for_tab(id))
+                            .is_some();
+                        if prompt_active {
+                            // The permission prompt takes priority over the site menu.
+                            hide_site_menu!();
+                        } else if site_menu_popup_open {
+                            hide_site_menu!();
+                        } else {
+                            if let Some(anchor) = value.get("anchor_left").and_then(Value::as_f64) {
+                                site_menu_anchor_left = anchor.clamp(0.0, window_logical().width);
+                            }
+                            force_hide_gshield!();
+                            force_hide_downloads!();
+                            force_hide_island!();
+                            let origin = push_site_menu(
+                                &site_menu_popup,
+                                &manager,
+                                &storage,
+                                &home_url,
+                                &settings_url,
+                                incognito,
+                            );
+                            if origin.is_some() {
+                                let sz = window_logical();
+                                let _ = site_menu_popup.set_bounds(site_menu_popup_rect(
+                                    sz.width,
+                                    current_toolbar_height,
+                                    site_menu_anchor_left,
+                                ));
+                                site_menu_close_token = site_menu_close_token.wrapping_add(1);
+                                let _ = site_menu_popup.set_visible(true);
+                                site_menu_popup_open = true;
+                                tabs::bring_to_front(&site_menu_popup);
+                                let _ = site_menu_popup.focus();
+                                show_popup_anim!(site_menu_popup);
+                                let _ = toolbar.evaluate_script(
+                                    "window.__gbrowseSetSiteMenuOpen && window.__gbrowseSetSiteMenuOpen(true);",
+                                );
+                            }
+                        }
+                    }
+                    Some("site_menu_close") => {
+                        hide_site_menu!();
+                    }
+                    Some("site_menu_set_permission") => {
+                        if site_menu_popup_open
+                            && let Some((active_origin, _)) = site_menu_payload(
+                                &manager,
+                                &storage,
+                                &home_url,
+                                &settings_url,
+                                incognito,
+                            )
+                        {
+                            let origin =
+                                value.get("origin").and_then(Value::as_str).unwrap_or("");
+                            let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+                            let decision = value
+                                .get("decision")
+                                .and_then(Value::as_str)
+                                .and_then(PermissionDecision::from_str);
+                            if origin == active_origin
+                                && permissions::is_valid_kind(kind)
+                                && storage.has_permission(origin, kind)
+                                && let Some(decision) = decision
+                            {
+                                storage.set_permission(origin, kind, decision, !incognito);
+                                permission_broker.resolve_matching(origin, kind, decision);
+                                push_settings_data(
+                                    &manager,
+                                    &storage,
+                                    &gshield,
+                                    &settings_url,
+                                );
+                                refresh_site_menu!();
+                                refresh_permission_prompt!();
+                            }
+                        }
+                    }
+                    Some("site_menu_forget_permission") => {
+                        if site_menu_popup_open
+                            && let Some((active_origin, _)) = site_menu_payload(
+                                &manager,
+                                &storage,
+                                &home_url,
+                                &settings_url,
+                                incognito,
+                            )
+                        {
+                            let origin =
+                                value.get("origin").and_then(Value::as_str).unwrap_or("");
+                            let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+                            if origin == active_origin
+                                && permissions::is_valid_kind(kind)
+                                && storage.remove_permission(origin, kind, !incognito)
+                            {
+                                push_settings_data(
+                                    &manager,
+                                    &storage,
+                                    &gshield,
+                                    &settings_url,
+                                );
+                                refresh_site_menu!();
+                                refresh_permission_prompt!();
+                            }
+                        }
+                    }
+                    Some("site_menu_reset") => {
+                        if site_menu_popup_open
+                            && let Some((active_origin, _)) = site_menu_payload(
+                                &manager,
+                                &storage,
+                                &home_url,
+                                &settings_url,
+                                incognito,
+                            )
+                        {
+                            let origin =
+                                value.get("origin").and_then(Value::as_str).unwrap_or("");
+                            if origin == active_origin {
+                                storage.remove_origin_permissions(origin, !incognito);
+                                push_settings_data(
+                                    &manager,
+                                    &storage,
+                                    &gshield,
+                                    &settings_url,
+                                );
+                                refresh_site_menu!();
+                                refresh_permission_prompt!();
+                            }
+                        }
+                    }
+                    Some("request_site_menu") => {
+                        refresh_site_menu!();
+                    }
+                    Some("open_settings_permissions") => {
+                        hide_site_menu!();
+                        close_popups(
+                            &mut gshield_popup_open,
+                            &mut downloads_popup_open,
+                            &mut island_popup_open,
+                            &mut site_menu_popup_open,
+                        );
+                        let existing = manager
+                            .tabs
+                            .iter()
+                            .position(|t| is_settings_url(&t.url, &settings_url));
+                        let existing_ready = existing
+                            .and_then(|idx| manager.tabs.get(idx))
+                            .is_some_and(|t| t.webview.is_some());
+                        let idx = if let Some(existing) = existing {
+                            existing
+                        } else {
+                            let i = manager.tabs.len();
+                            manager
+                                .add_lazy_tab(settings_url.clone(), "Settings — G-browse".to_string());
+                            i
+                        };
+                        activate_and_sync!(idx, save: false, focus_url: false);
+                        session_dirty = true;
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        if existing_ready {
+                            push_settings_section(&manager, &settings_url, "permissions");
+                        } else {
+                            // A newly-created (or freshly un-hibernated) Settings
+                            // page handshakes with request_settings_data on mount;
+                            // reply with the pending section then.
+                            pending_settings_section = Some("permissions");
+                        }
                     }
                     Some("island_media") => {
                         if let Some(cmd_str) = value.get("cmd").and_then(Value::as_str) {
@@ -1669,6 +2136,7 @@ fn main() -> wry::Result<()> {
                                             &settings_url,
                                         );
                                     }
+                                    refresh_site_menu!();
                                     refresh_permission_prompt!();
                                 }
                             }
@@ -1696,11 +2164,13 @@ fn main() -> wry::Result<()> {
                         {
                             storage.remove_permission(origin, kind, !incognito);
                             push_settings_data(&manager, &storage, &gshield, &settings_url);
+                            refresh_site_menu!();
                         }
                     }
                     Some("clear_permissions") => {
                         storage.clear_permissions(!incognito);
                         push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        refresh_site_menu!();
                     }
                     Some("toggle_mute") => {
                         if let Some(id) = value.get("id").and_then(Value::as_u64)
@@ -1892,6 +2362,9 @@ fn main() -> wry::Result<()> {
                     }
                     Some("request_settings_data") => {
                         push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        if let Some(section) = pending_settings_section.take() {
+                            push_settings_section(&manager, &settings_url, section);
+                        }
                         if let Some(tag) = &staged_update_tag
                             && let Ok(encoded) =
                                 serde_json::to_string(&json!({ "status": "ready", "tag": tag }))
@@ -1942,6 +2415,7 @@ fn main() -> wry::Result<()> {
                                 gshield_popup_open,
                                 downloads_popup_open,
                                 permission_popup_open,
+                                site_menu_popup_open,
                             );
                         }
                     }
@@ -1993,6 +2467,7 @@ fn main() -> wry::Result<()> {
                     &mut session_dirty,
                 );
                 if is_active {
+                    hide_site_menu!();
                     sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
                 if navigated {
@@ -2028,6 +2503,7 @@ fn main() -> wry::Result<()> {
                     &mut session_dirty,
                 );
                 if is_active {
+                    hide_site_menu!();
                     sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
             }
@@ -2103,6 +2579,9 @@ fn main() -> wry::Result<()> {
                         }
                     }
                     if is_loading {
+                        if idx == manager.active_index {
+                            hide_site_menu!();
+                        }
                         sync_media_controller(&mut media, &manager, &audio_stack, last_audio_tab_id);
                         sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
                         if island_popup_open
@@ -2302,7 +2781,12 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::FullscreenChanged(enter)) => {
                 is_fullscreen = enter;
                 if enter {
-                    close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
+                    close_popups(
+                        &mut gshield_popup_open,
+                        &mut downloads_popup_open,
+                        &mut island_popup_open,
+                        &mut site_menu_popup_open,
+                    );
                     let _ = toolbar.set_visible(false);
                     window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     let phys = window.inner_size();
@@ -2336,6 +2820,14 @@ fn main() -> wry::Result<()> {
                             .set_bounds(permission_popup_rect(sz.width, current_toolbar_height));
                         tabs::bring_to_front(&permission_popup);
                     }
+                    if site_menu_popup_open {
+                        let _ = site_menu_popup.set_bounds(site_menu_popup_rect(
+                            sz.width,
+                            current_toolbar_height,
+                            site_menu_anchor_left,
+                        ));
+                        tabs::bring_to_front(&site_menu_popup);
+                    }
                 }
             }
 
@@ -2347,9 +2839,39 @@ fn main() -> wry::Result<()> {
             }
 
             Event::UserEvent(UserEvent::ClosePopups) => {
-                island_popup_open = false;
-                close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
+                hide_gshield_popup!();
+                hide_downloads_popup!();
+                hide_island_popup!();
+                hide_site_menu!();
             }
+
+            Event::UserEvent(UserEvent::PopupHide { kind, token }) => match kind {
+                PopupKind::GShield => {
+                    if !gshield_popup_open && token == gshield_close_token {
+                        let _ = gshield_popup.set_visible(false);
+                    }
+                }
+                PopupKind::Downloads => {
+                    if !downloads_popup_open && token == downloads_close_token {
+                        let _ = downloads_popup.set_visible(false);
+                    }
+                }
+                PopupKind::Island => {
+                    if !island_popup_open && token == island_close_token {
+                        let _ = island_popup.set_visible(false);
+                    }
+                }
+                PopupKind::SiteMenu => {
+                    if !site_menu_popup_open && token == site_menu_close_token {
+                        let _ = site_menu_popup.set_visible(false);
+                    }
+                }
+                PopupKind::Permission => {
+                    if !permission_popup_open && token == permission_close_token {
+                        let _ = permission_popup.set_visible(false);
+                    }
+                }
+            },
 
             Event::UserEvent(UserEvent::AudioBands(bands)) => {
                 if let Ok(encoded) = serde_json::to_string(&bands) {

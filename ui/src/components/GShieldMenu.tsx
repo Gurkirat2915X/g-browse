@@ -78,14 +78,15 @@ export function GShieldMenu(props: GShieldMenuProps) {
             role="switch"
             aria-checked={props.enabled ? "true" : "false"}
             aria-label="G-Shield for this site"
-            class="relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none transition-colors after:absolute after:top-[3px] after:h-[18px] after:w-[18px] after:rounded-full after:bg-white after:shadow after:transition-[left] after:content-['']"
-            classList={{
-              "bg-shield-on after:left-[23px]": props.enabled,
-              "bg-border-input after:left-[3px]": !props.enabled,
-            }}
+            class="site-switch motion-press relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none p-0"
             title="Toggle G-Shield for this site"
             onClick={props.onToggleSite}
-          />
+          >
+            <span
+              class="motion-switch-knob absolute top-[3px] left-[3px] h-[18px] w-[18px] rounded-full bg-white shadow"
+              style={{ "--switch-travel": "20px" }}
+            />
+          </button>
         </div>
 
         <div class="flex items-baseline justify-between border-b border-border-soft px-3.5 py-2.5">

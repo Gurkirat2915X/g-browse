@@ -39,7 +39,7 @@ function GShieldPopupApp() {
   });
 
   return (
-    <div style={{ width: "100%", height: "100%", background: "var(--bg-panel)" }}>
+    <div class="popup-surface" style={{ width: "100%", height: "100%", background: "var(--bg-panel)" }}>
       <GShieldMenu
         enabled={enabled()}
         count={count()}

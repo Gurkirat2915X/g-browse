@@ -302,6 +302,18 @@ export function SettingsApp() {
       clearTimeout(updateTimer);
       if (state) setUpdate(state);
     };
+    window.__gbrowseSetSettingsSection = (next) => {
+      if (
+        next === "settings" ||
+        next === "gshield" ||
+        next === "permissions" ||
+        next === "history" ||
+        next === "bookmarks" ||
+        next === "whatsnew"
+      ) {
+        setSection(next);
+      }
+    };
     postIpc({ type: "request_settings_data" });
     postIpc({ type: "request_whats_new" });
   });
@@ -350,7 +362,8 @@ export function SettingsApp() {
         </button>
       </aside>
 
-      <main class="flex max-w-[820px] flex-1 flex-col gap-[18px] px-9 py-7">
+      <main class="flex min-w-0 flex-1 justify-center px-9 py-7">
+        <div class="settings-content flex w-full max-w-[820px] flex-col gap-[18px]">
         <Show when={section() === "settings"}>
           <div class="flex items-center justify-between gap-3">
             <h1 class="text-[22px] font-bold text-text-strong">Settings</h1>
@@ -537,6 +550,7 @@ export function SettingsApp() {
             row={(item, remove) => <BookmarkRow item={item} onRemove={remove} />}
           />
         </Show>
+        </div>
       </main>
     </div>
   );

@@ -222,6 +222,65 @@ impl Storage {
         }
     }
 
+    pub fn has_permission(&self, origin: &str, kind: &str) -> bool {
+        self.permissions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(origin)?.get(kind).cloned())
+            .is_some()
+    }
+
+    /// Removes every remembered permission for one exact origin so the site
+    /// asks again next time. Persists once when anything changed.
+    pub fn remove_origin_permissions(&self, origin: &str, persist: bool) -> bool {
+        if origin.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut payload = None;
+        if let Ok(mut map) = self.permissions.lock()
+            && map.remove(origin).is_some()
+        {
+            changed = true;
+            if persist && self.persist_permissions {
+                payload = Some(permissions_to_json(&map));
+            }
+        }
+        if let Some(payload) = payload {
+            self.write_async("permissions.json", payload);
+        }
+        changed
+    }
+
+    /// Remembered permissions for exactly one origin, sorted by display label.
+    pub fn origin_permissions_json(&self, origin: &str) -> Value {
+        let mut rows: Vec<(String, String, String)> = Vec::new();
+        if let Ok(map) = self.permissions.lock()
+            && let Some(kinds) = map.get(origin)
+        {
+            for (kind, decision) in kinds {
+                let info = info_for_kind(kind);
+                rows.push((info.label.to_string(), kind.clone(), decision.clone()));
+            }
+        }
+        rows.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        Value::Array(
+            rows.into_iter()
+                .map(|(label, kind, decision)| {
+                    json!({
+                        "kind": kind,
+                        "label": label,
+                        "decision": decision,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     pub fn remove_permission(&self, origin: &str, kind: &str, persist: bool) -> bool {
         let mut changed = false;
         let mut payload = None;
@@ -785,5 +844,60 @@ mod tests {
             s2.permission_decision("https://example.com", "microphone"),
             Some(PermissionDecision::Allow)
         );
+    }
+
+    #[test]
+    fn origin_permissions_are_sorted_scoped_and_resettable() {
+        let s = storage_with(vec![], vec![]);
+        s.set_permission(
+            "https://example.com",
+            "notifications",
+            PermissionDecision::Allow,
+            true,
+        );
+        s.set_permission(
+            "https://example.com",
+            "camera",
+            PermissionDecision::Block,
+            true,
+        );
+        s.set_permission(
+            "https://example.com:8443",
+            "camera",
+            PermissionDecision::Allow,
+            true,
+        );
+        let rows = s.origin_permissions_json("https://example.com");
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        // Sorted by label: Camera before Notifications.
+        assert_eq!(rows[0]["kind"], "camera");
+        assert_eq!(rows[0]["label"], "Camera");
+        assert_eq!(rows[0]["decision"], "block");
+        assert_eq!(rows[1]["kind"], "notifications");
+        assert_eq!(rows[1]["decision"], "allow");
+        assert!(s.has_permission("https://example.com", "camera"));
+        assert!(!s.has_permission("https://example.com", "microphone"));
+        // Other origins (including other ports) are untouched by a reset.
+        assert!(
+            s.origin_permissions_json("https://example.com:8443")
+                .as_array()
+                .is_some_and(|a| a.len() == 1)
+        );
+        assert!(s.remove_origin_permissions("https://example.com", true));
+        assert!(!s.remove_origin_permissions("https://example.com", true));
+        assert_eq!(
+            s.origin_permissions_json("https://example.com")
+                .as_array()
+                .map(|a| a.len()),
+            Some(0)
+        );
+        assert_eq!(
+            s.origin_permissions_json("https://example.com:8443")
+                .as_array()
+                .map(|a| a.len()),
+            Some(1)
+        );
+        assert_eq!(s.permissions_json().as_array().map(|a| a.len()), Some(1));
     }
 }

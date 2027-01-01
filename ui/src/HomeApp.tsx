@@ -83,7 +83,7 @@ export function HomeApp() {
         </div>
 
         <form
-          class="flex h-[54px] w-full items-center gap-2.5 rounded-full border border-[var(--search-border)] bg-[var(--search-bg)] pr-2.5 pl-5 shadow-[var(--search-shadow)] transition-all focus-within:border-accent focus-within:bg-[var(--search-bg-focus)] focus-within:ring-3 focus-within:ring-accent/20"
+          class="home-search flex h-[54px] w-full items-center gap-2.5 rounded-full border border-[var(--search-border)] bg-[var(--search-bg)] pr-2.5 pl-5 shadow-[var(--search-shadow)] focus-within:border-accent focus-within:bg-[var(--search-bg-focus)] focus-within:ring-3 focus-within:ring-accent/20"
           action="https://www.google.com/search"
           method="get"
           onSubmit={handleSubmit}
@@ -104,7 +104,7 @@ export function HomeApp() {
           />
           <button
             type="submit"
-            class="home-search-btn h-9 shrink-0 cursor-pointer rounded-full px-[18px] text-[13px] font-semibold text-white transition-all hover:brightness-110 active:scale-[0.97]"
+            class="home-search-btn motion-press h-9 shrink-0 cursor-pointer rounded-full px-[18px] text-[13px] font-semibold text-white hover:brightness-110"
           >
             Search
           </button>
@@ -114,7 +114,7 @@ export function HomeApp() {
           <For each={SHORTCUTS}>
             {(item) => (
               <a
-                class="inline-flex items-center gap-2 rounded-full border border-[var(--chip-border)] bg-[var(--chip-bg)] px-3.5 py-2 text-[13px] text-[var(--chip-text)] no-underline transition-colors hover:border-[var(--chip-border-hover)] hover:bg-[var(--chip-bg-hover)] hover:text-[var(--chip-text-hover)]"
+                class="home-chip motion-press inline-flex items-center gap-2 rounded-full border border-[var(--chip-border)] bg-[var(--chip-bg)] px-3.5 py-2 text-[13px] text-[var(--chip-text)] no-underline hover:border-[var(--chip-border-hover)] hover:bg-[var(--chip-bg-hover)] hover:text-[var(--chip-text-hover)]"
                 href={item.url}
               >
                 {item.label}

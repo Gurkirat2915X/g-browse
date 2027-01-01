@@ -54,13 +54,14 @@ function Toggle(props: { checked: boolean; title: string; onChange: () => void; 
       aria-label={props.title}
       title={props.title}
       disabled={props.disabled}
-      class="relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none transition-colors after:absolute after:top-[3px] after:h-[18px] after:w-[18px] after:rounded-full after:bg-white after:shadow after:transition-[left] after:content-[''] disabled:cursor-default disabled:opacity-50"
-      classList={{
-        "bg-shield-on after:left-[23px]": props.checked,
-        "bg-border-input after:left-[3px]": !props.checked,
-      }}
+      class="site-switch relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none p-0 disabled:cursor-default disabled:opacity-50"
       onClick={props.onChange}
-    />
+    >
+      <span
+        class="motion-switch-knob absolute top-[3px] left-[3px] h-[18px] w-[18px] rounded-full bg-white shadow"
+        style={{ "--switch-travel": "20px" }}
+      />
+    </button>
   );
 }
 

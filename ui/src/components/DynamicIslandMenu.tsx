@@ -29,7 +29,7 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
     return 0.18 + clamped * 0.82;
   };
   return (
-    <div class="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[18px] border border-white/15 bg-[#0b0b0f] p-3.5 text-white shadow-2xl">
+    <div class="popup-surface relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[18px] border border-white/15 bg-[#0b0b0f] p-3.5 text-white shadow-2xl">
       {/* Blurred album-art ambient backdrop */}
       <Show when={props.data.artwork}>
         <img

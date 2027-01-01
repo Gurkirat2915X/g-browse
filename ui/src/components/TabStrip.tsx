@@ -1,6 +1,12 @@
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { Globe, Minus, Plus, Settings, Square, VenetianMask, Volume2, VolumeX, X } from "lucide-solid";
 import type { TabRecord } from "../ipc";
+import {
+  prefersReducedMotion,
+  springDuration,
+  springEasing,
+  springFallback,
+} from "../motion";
 import { Logo } from "./Logo";
 
 interface TabStripProps {
@@ -22,8 +28,74 @@ export function TabStrip(props: TabStripProps) {
   const [draggedId, setDraggedId] = createSignal<number | null>(null);
   const [dragOverId, setDragOverId] = createSignal<number | null>(null);
   const [brokenFavicons, setBrokenFavicons] = createSignal<Record<string, boolean>>({});
+  const [closingIds, setClosingIds] = createSignal<Set<number>>(new Set());
 
   let tablistEl: HTMLDivElement | undefined;
+  const closeTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  const flipAnims = new Map<number, Animation>();
+  let lastRects = new Map<number, DOMRect>();
+  let flipRaf = 0;
+
+  const closeWithAnimation = (id: number) => {
+    if (closingIds().has(id)) return;
+    setClosingIds((prev) => new Set(prev).add(id));
+    const timer = setTimeout(() => {
+      closeTimers.delete(id);
+      setClosingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      props.onClose(id);
+    }, 150);
+    closeTimers.set(id, timer);
+  };
+
+  onCleanup(() => {
+    for (const timer of closeTimers.values()) clearTimeout(timer);
+    closeTimers.clear();
+    if (flipRaf) cancelAnimationFrame(flipRaf);
+    for (const anim of flipAnims.values()) anim.cancel();
+    flipAnims.clear();
+  });
+
+  // FLIP animation for tab reorders / closes: spring existing tab nodes from
+  // their previous x position into place.
+  createEffect(() => {
+    const orderKey = props.tabs.map((tab) => tab.id).join(",");
+    void orderKey;
+    if (flipRaf) cancelAnimationFrame(flipRaf);
+    flipRaf = requestAnimationFrame(() => {
+      flipRaf = 0;
+      const rows = tabRows();
+      const next = new Map<number, DOMRect>();
+      for (const row of rows) {
+        const id = rowIdOf(row);
+        if (id === null || closingIds().has(id)) continue;
+        const rect = row.getBoundingClientRect();
+        next.set(id, rect);
+        const prev = lastRects.get(id);
+        if (prev && !prefersReducedMotion()) {
+          const dx = prev.left - rect.left;
+          if (Math.abs(dx) > 0.5) {
+            flipAnims.get(id)?.cancel();
+            const token = "spatial-fast" as const;
+            const keyframes = [{ transform: `translateX(${dx}px)` }, { transform: "translateX(0)" }];
+            const options = { duration: springDuration(token), easing: springEasing(token) };
+            try {
+              flipAnims.set(id, row.animate(keyframes, options));
+            } catch {
+              flipAnims.set(
+                id,
+                row.animate(keyframes, { ...options, easing: springFallback(token) })
+              );
+            }
+          }
+        }
+      }
+      lastRects = next;
+    });
+  });
 
   const isSettingsTab = (url: string) => {
     const lower = url.replace(/%20/g, " ").replace(/\\/g, "/").toLowerCase();
@@ -152,12 +224,13 @@ export function TabStrip(props: TabStripProps) {
                   "border-transparent bg-bg-tab text-text-muted hover:bg-bg-tab-hover hover:text-text-strong":
                     !isActive(),
                   "border-l-2 border-l-accent": dragOverId() === tab.id && draggedId() !== tab.id,
+                  "tab-closing": closingIds().has(tab.id),
                 }}
                 onClick={() => props.onSelect(tab.id)}
                 onAuxClick={(e) => {
                   if (e.button === 1) {
                     e.preventDefault();
-                    props.onClose(tab.id);
+                    closeWithAnimation(tab.id);
                   }
                 }}
                 onDragStart={(e) => {
@@ -250,7 +323,7 @@ export function TabStrip(props: TabStripProps) {
                   aria-label={`Close ${tab.title() || "New Tab"}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    props.onClose(tab.id);
+                    closeWithAnimation(tab.id);
                   }}
                 >
                   <X size={13} stroke-width={2} />
@@ -263,7 +336,7 @@ export function TabStrip(props: TabStripProps) {
         <button
           type="button"
           tabIndex={0}
-          class="mb-0.5 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
+          class="motion-press mb-0.5 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
           title="New Tab (Ctrl+T)"
           aria-label="New tab"
           onClick={props.onNewTab}

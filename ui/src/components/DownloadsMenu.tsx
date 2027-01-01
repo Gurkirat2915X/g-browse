@@ -31,7 +31,7 @@ export function DownloadsMenu(props: DownloadsMenuProps) {
   const isEmpty = () => props.data.active.length === 0 && props.data.recent.length === 0;
 
   return (
-    <div class="flex h-full w-full flex-col overflow-hidden rounded-[10px] border border-border bg-bg-panel">
+    <div class="popup-surface flex h-full w-full flex-col overflow-hidden rounded-[10px] border border-border bg-bg-panel">
       <div class="flex shrink-0 items-center justify-between border-b border-border-soft py-2 pr-2.5 pl-3.5">
         <span class="text-[13px] font-bold text-text-strong">Downloads</span>
         <button

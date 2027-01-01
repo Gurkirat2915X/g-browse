@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { Show, createEffect, on } from "solid-js";
 import {
   ArrowLeft,
   ArrowRight,
@@ -29,6 +29,7 @@ interface NavBarProps {
   nowPlaying: NowPlayingData;
   bands: number[];
   activeDownloads: number;
+  siteMenuOpen: boolean;
   /** Index of the highlighted suggestion row, -1 when none. */
   activeSuggestion: number;
   setInputRef: (el: HTMLInputElement) => void;
@@ -44,6 +45,7 @@ interface NavBarProps {
   onToggleBookmark: () => void;
   onToggleGShieldPanel: (e: MouseEvent) => void;
   onToggleIslandPanel: (e: MouseEvent) => void;
+  onToggleSiteMenu: (e: MouseEvent) => void;
   onToggleDownloadsPanel: (e: MouseEvent) => void;
   onToggleFind: () => void;
   onOpenIncognito: () => void;
@@ -51,10 +53,11 @@ interface NavBarProps {
 }
 
 const iconBtnClass =
-  "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:enabled:bg-bg-hover hover:enabled:text-text-strong disabled:cursor-default disabled:opacity-35";
+  "motion-press inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-icon transition-colors hover:enabled:bg-bg-hover hover:enabled:text-text-strong disabled:cursor-default disabled:opacity-35";
 
 export function NavBar(props: NavBarProps) {
   const isSecure = () => props.url.startsWith("https://");
+  const isWebPage = () => /^https?:\/\//i.test(props.url);
   // The url signal is "" on the home page; there is nothing to bookmark there.
   const isHome = () => props.url === "";
   const isInternal = () => {
@@ -65,6 +68,37 @@ export function NavBar(props: NavBarProps) {
     if (isInternal()) return "G-browse internal page";
     return isSecure() ? "Secure connection (HTTPS)" : "Not HTTPS";
   };
+
+  let starBtn: HTMLButtonElement | undefined;
+  let downloadBadge: HTMLSpanElement | undefined;
+
+  // Springy star pop when bookmark state toggles.
+  createEffect(
+    on(
+      () => props.isBookmarked,
+      (bookmarked, prev) => {
+        if (prev === undefined || prev === bookmarked || !starBtn) return;
+        starBtn.classList.remove("star-pop");
+        void starBtn.offsetWidth;
+        starBtn.classList.add("star-pop");
+      },
+      { defer: true }
+    )
+  );
+
+  // Pop the downloads badge when a download starts/completes.
+  createEffect(
+    on(
+      () => props.activeDownloads,
+      (count, prev) => {
+        if (prev === undefined || !count || count === prev || !downloadBadge) return;
+        downloadBadge.classList.remove("motion-pop-trigger");
+        void downloadBadge.offsetWidth;
+        downloadBadge.classList.add("motion-pop-trigger");
+      },
+      { defer: true }
+    )
+  );
 
   return (
     <div class="relative flex h-[44px] items-center gap-1.5 border-b border-border bg-bg-nav px-2.5">
@@ -115,16 +149,46 @@ export function NavBar(props: NavBarProps) {
         }}
       >
         <Show when={props.url.length > 0}>
-          <span
-            class="inline-flex shrink-0 items-center"
-            classList={{
-              "text-shield-on": isSecure(),
-              "text-text-dim": !isSecure(),
-            }}
-            title={securityTitle()}
+          <Show
+            when={isWebPage()}
+            fallback={
+              <span
+                class="inline-flex shrink-0 items-center"
+                classList={{
+                  "text-shield-on": isSecure(),
+                  "text-text-dim": !isSecure(),
+                }}
+                title={securityTitle()}
+              >
+                {isSecure() ? (
+                  <Lock size={12} stroke-width={2.2} />
+                ) : (
+                  <Globe size={12} stroke-width={2} />
+                )}
+              </span>
+            }
           >
-            {isSecure() ? <Lock size={12} stroke-width={2.2} /> : <Globe size={12} stroke-width={2} />}
-          </span>
+            <button
+              type="button"
+              data-popup-toggle="true"
+              class="motion-press inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent hover:bg-bg-hover"
+              classList={{
+                "bg-bg-hover ring-1 ring-border-input": props.siteMenuOpen,
+                "text-shield-on": isSecure(),
+                "text-text-dim": !isSecure(),
+              }}
+              title={`${securityTitle()} — site controls`}
+              aria-label="Site controls"
+              aria-expanded={props.siteMenuOpen ? "true" : "false"}
+              onClick={props.onToggleSiteMenu}
+            >
+              {isSecure() ? (
+                <Lock size={12} stroke-width={2.2} />
+              ) : (
+                <Globe size={12} stroke-width={2} />
+              )}
+            </button>
+          </Show>
         </Show>
         <input
           ref={props.setInputRef}
@@ -147,7 +211,8 @@ export function NavBar(props: NavBarProps) {
         />
         <button
           type="button"
-          class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent transition-colors hover:enabled:bg-bg-hover disabled:cursor-default disabled:opacity-35"
+          ref={starBtn}
+          class="motion-press inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent transition-colors hover:enabled:bg-bg-hover disabled:cursor-default disabled:opacity-35"
           classList={{
             "text-yellow-500": props.isBookmarked,
             "text-text-icon": !props.isBookmarked,
@@ -173,7 +238,7 @@ export function NavBar(props: NavBarProps) {
       <button
         type="button"
         data-popup-toggle="true"
-        class="inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-border-input bg-bg-input px-2 text-[11px] font-semibold transition-colors hover:bg-bg-hover [&_svg]:block [&_svg]:h-[15px] [&_svg]:w-[15px]"
+        class="motion-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-border-input bg-bg-input px-2 text-[11px] font-semibold transition-colors hover:bg-bg-hover [&_svg]:block [&_svg]:h-[15px] [&_svg]:w-[15px]"
         classList={{
           "text-shield-on": props.gshieldEnabled,
           "text-text-dim opacity-70": !props.gshieldEnabled,
@@ -199,7 +264,10 @@ export function NavBar(props: NavBarProps) {
       >
         <Download size={15} stroke-width={2} />
         <Show when={props.activeDownloads > 0}>
-          <span class="absolute top-0.5 right-0.5 h-3.5 min-w-3.5 rounded-full bg-accent px-0.5 text-center text-[9px] font-bold leading-3.5 text-white">
+          <span
+            ref={downloadBadge}
+            class="motion-pop-in absolute top-0.5 right-0.5 h-3.5 min-w-3.5 rounded-full bg-accent px-0.5 text-center text-[9px] font-bold leading-3.5 text-white"
+          >
             {props.activeDownloads}
           </span>
         </Show>

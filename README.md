@@ -44,13 +44,15 @@ Download the latest release from the [Releases page](https://github.com/Gurkirat
 - **Smooth multi-tab browsing** — lazy session restore, drag-to-reorder tabs, middle-click to close, tab favicons, click-to-mute speaker icon, hover link previews, and automatic hibernation for silent inactive tabs after 30 minutes.
 - **G-Shield** (<img src="assets/g-shield.svg" alt="G-Shield" width="14" height="14" /> built-in) — ad, tracker & annoyances blocker powered by the `adblock` engine (EasyList syntax): EasyList + EasyPrivacy subscriptions with auto-update, cosmetic filtering, uBlock scriptlet support, `$redirect` stubs, `$removeparam` URL cleaning, element picker, blocked-request log, custom rules editor, per-site allowlist, live layer toggles, and a full settings control center.
 - **Site permission prompts** — per-site prompts for camera, microphone, location, notifications, clipboard, and other browser capabilities, with remembered Allow/Block choices (X or Esc denies once), a Settings → Permissions manager to revoke or clear entries, and session-only permissions in Incognito. Decisions are stored in `%LOCALAPPDATA%\g-browse\permissions.json`.
+- **Site controls popover** — click the lock (HTTPS) or globe (HTTP) in the URL bar for the active site's exact origin, security status, and remembered permissions. Toggle each permission Allow ↔ Block, forget one permission to ask again, reset all permissions for that site, or jump straight to Settings → Permissions. Incognito shows a purple session-only popover that never writes `permissions.json`.
+- **Material 3 Expressive motion** — physics-based spring animations (CSS `linear()` spring curves with cubic-bezier fallbacks) for popovers, permission prompts, toolbar dropdowns, tabs, switches, status pills, and Settings sections, with staggered list rows and full `prefers-reduced-motion` support.
 - **What's New** — update changelog rendered from GitHub Releases (Markdown) in Settings, opened automatically after an update.
 - **Profile-aware data layout** — G-Shield keeps its settings, lists and rules under `%LOCALAPPDATA%\g-browse\g-shield` (migrating legacy `g-block` data automatically).
-- **Live Media Controls (Dynamic Island)** — compact toolbar pill that appears only while audio is playing, expands to show artwork and playback controls, drives real-time frequency-band bars via Windows WASAPI loopback FFT, and integrates with the native Windows Now Playing overlay.
+- **Live Media Controls (Dynamic Island)** — compact toolbar pill that appears while audio is playing or paused, expands to show artwork and playback controls, drives real-time frequency-band bars via Windows WASAPI loopback FFT, and integrates with the native Windows Now Playing overlay (paused media stays controllable).
 - **Downloads manager** — Save As dialog, multiple concurrent downloads with live progress/speed and cancel button, plus quick access to the last 3 completed downloads.
 - **Incognito Mode** — dedicated purple-themed private browsing windows that don't save history or cookies.
 - **Settings, History & Bookmarks** — built-in tab with live search, newest/oldest sorting, 20-per-page pagination, and individual entry removal.
-- **Built-in Updater** — checks GitHub Releases from Settings, verifies SHA-256 checksums, swaps the binary safely, and restarts automatically.
+- **Built-in Updater** — checks GitHub Releases at most once every 24 hours on startup (with an on-demand check in Settings), verifies SHA-256 checksums, swaps the binary safely, and restarts automatically.
 - **SPA-aware address bar** — stays in sync across client-side `pushState`, `replaceState`, `popstate`, and `hashchange` navigations.
 
 ---
@@ -137,8 +139,8 @@ g-browse/
 │   └── updater.rs          # GitHub Releases updater with SHA-256 verification
 └── ui/                     # SolidJS + TypeScript + Vite + Tailwind CSS v4
     ├── src/
-    │   ├── components/     # TabStrip, NavBar, GShieldMenu, GShieldSettings, PermissionPrompt, PermissionsSettings, WhatsNewPage, DynamicIsland*, DownloadsMenu, FindBar, Suggestions
-    │   ├── styles/         # Tailwind v4 theme tokens, What's New Markdown styles & keyframes
+    │   ├── components/     # TabStrip, NavBar, SiteMenu, GShieldMenu, GShieldSettings, PermissionPrompt, PermissionsSettings, WhatsNewPage, DynamicIsland*, DownloadsMenu, FindBar, Suggestions
+    │   ├── styles/         # Tailwind v4 theme + M3 Expressive spring motion tokens, What's New Markdown styles
     │   ├── ipc.ts          # Typed Rust ↔ UI bridge
     │   ├── ToolbarApp.tsx
     │   ├── HomeApp.tsx

@@ -12,6 +12,7 @@ if (window.__gbrowseInitialIncognito) {
 
 function PermissionPopupApp() {
   const [prompt, setPrompt] = createSignal<PermissionPromptData | null>(null);
+  let decidedId = 0;
 
   createPopupShell({
     closeMessage: () => ({
@@ -25,6 +26,12 @@ function PermissionPopupApp() {
 
   onMount(() => {
     window.__gbrowseSetPermissionPrompt = (data) => {
+      if (!data) {
+        decidedId = 0;
+        setPrompt(null);
+        return;
+      }
+      if (data.id !== prompt()?.id) decidedId = 0;
       setPrompt(data);
     };
     postIpc({ type: "request_permission_prompt" });
@@ -32,8 +39,10 @@ function PermissionPopupApp() {
 
   const decide = (decision: PermissionChoice) => {
     const current = prompt();
-    if (!current) return;
-    setPrompt(null);
+    if (!current || decidedId === current.id) return;
+    // Keep the prompt mounted so the host can play the exit animation before
+    // hiding the popup WebView; a new prompt replaces it via the next push.
+    decidedId = current.id;
     postIpc({ type: "permission_decision", id: current.id, decision });
   };
 

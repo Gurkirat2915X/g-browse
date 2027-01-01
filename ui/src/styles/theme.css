@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./motion.css";
 
 /* Tailwind v4 theme tokens mapped to live CSS variables (auto-updates for Light/Dark & Incognito). */
 @theme {

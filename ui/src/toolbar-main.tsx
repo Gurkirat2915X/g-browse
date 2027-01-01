@@ -76,6 +76,7 @@ const [suggestions, setSuggestions] = createSignal<SuggestionItem[]>([]);
 const [selectedSuggestion, setSelectedSuggestion] = createSignal(-1);
 
 const [activeDownloads, setActiveDownloads] = createSignal(0);
+const [siteMenuOpen, setSiteMenuOpen] = createSignal(false);
 
 let urlInputEl: HTMLInputElement | undefined;
 let findInputEl: HTMLInputElement | undefined;
@@ -139,6 +140,7 @@ const bridge: ToolbarBridge = {
   selectedSuggestion,
   setSelectedSuggestion,
   activeDownloads,
+  siteMenuOpen,
   setUrlInput: (el) => {
     urlInputEl = el;
   },
@@ -250,6 +252,10 @@ window.__gbrowseSetNowPlaying = (payload) => {
 
 window.__gbrowseSetAudioBands = (next) => {
   if (Array.isArray(next)) setBands(next);
+};
+
+window.__gbrowseSetSiteMenuOpen = (open) => {
+  setSiteMenuOpen(Boolean(open));
 };
 
 const root = document.getElementById("root");

@@ -62,8 +62,11 @@ export function PermissionsSettings(props: PermissionsSettingsProps) {
           }
         >
           <For each={props.entries}>
-            {(entry) => (
-              <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5 last:border-b-0">
+            {(entry, index) => (
+              <div
+                class="stagger-row flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5 last:border-b-0"
+                style={{ "--row-index": String(Math.min(index(), 5)) }}
+              >
                 <div class="flex min-w-0 flex-1 items-center gap-2.5">
                   <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent">
                     <PermissionKindIcon kind={entry.kind} class="h-4 w-4" />

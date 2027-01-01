@@ -72,6 +72,23 @@
   -webkit-text-fill-color: transparent;
 }
 
+.home-search {
+  transition:
+    border-color var(--motion-effects-default) var(--spring-effects-default),
+    background-color var(--motion-effects-default) var(--spring-effects-default),
+    box-shadow var(--motion-effects-default) var(--spring-effects-default),
+    transform var(--motion-spatial-fast) var(--spring-spatial-fast);
+}
+.home-search:focus-within {
+  transform: translateY(-1px) scale(1.005);
+}
+.home-chip {
+  transition:
+    transform var(--motion-spatial-fast) var(--spring-spatial-fast),
+    background-color var(--motion-effects-fast) var(--spring-effects-fast),
+    border-color var(--motion-effects-fast) var(--spring-effects-fast),
+    color var(--motion-effects-fast) var(--spring-effects-fast);
+}
 .home-search-btn {
   background: linear-gradient(135deg, #3b82f6, #6366f1);
 }

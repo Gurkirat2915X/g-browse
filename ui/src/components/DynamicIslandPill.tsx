@@ -22,7 +22,7 @@ export function DynamicIslandPill(props: DynamicIslandPillProps) {
     <button
       type="button"
       data-popup-toggle="true"
-      class="inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/10 bg-[#09090b] pr-2.5 pl-1 text-white shadow-sm transition-transform hover:scale-[1.03] active:scale-[0.98]"
+      class="motion-pop-in motion-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/10 bg-[#09090b] pr-2.5 pl-1 text-white shadow-sm"
       title={
         props.nowPlaying.is_playing
           ? props.nowPlaying.title

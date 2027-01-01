@@ -59,7 +59,7 @@ interface PermissionPromptProps {
 export function PermissionPrompt(props: PermissionPromptProps) {
   return (
     <div
-      class="flex h-full w-full flex-col overflow-hidden rounded-xl border border-border bg-bg-panel shadow-2xl"
+      class="popup-surface popup-primary flex h-full w-full flex-col overflow-hidden rounded-xl border border-border bg-bg-panel shadow-2xl"
       role="dialog"
       aria-label={`Permission request from ${props.prompt.host}`}
       data-permission-kind={props.prompt.kind}
@@ -81,7 +81,7 @@ export function PermissionPrompt(props: PermissionPromptProps) {
             </div>
             <button
               type="button"
-              class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-dim transition-colors hover:bg-bg-hover hover:text-text-strong"
+              class="motion-press inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-text-dim transition-colors hover:bg-bg-hover hover:text-text-strong"
               title="Dismiss (Esc)"
               aria-label="Dismiss permission prompt"
               onClick={() => props.onDecision("dismiss")}
@@ -102,14 +102,14 @@ export function PermissionPrompt(props: PermissionPromptProps) {
         <div class="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            class="inline-flex h-8 cursor-pointer items-center rounded-lg border border-border-input bg-bg-input px-3.5 text-xs font-semibold text-text transition-colors hover:bg-bg-hover"
+            class="motion-press inline-flex h-8 cursor-pointer items-center rounded-lg border border-border-input bg-bg-input px-3.5 text-xs font-semibold text-text transition-colors hover:bg-bg-hover"
             onClick={() => props.onDecision("block")}
           >
             Block
           </button>
           <button
             type="button"
-            class="inline-flex h-8 cursor-pointer items-center rounded-lg border border-transparent bg-accent px-3.5 text-xs font-semibold text-white transition-opacity hover:opacity-90"
+            class="motion-press inline-flex h-8 cursor-pointer items-center rounded-lg border border-transparent bg-accent px-3.5 text-xs font-semibold text-white transition-opacity hover:opacity-90"
             onClick={() => props.onDecision("allow")}
           >
             Allow

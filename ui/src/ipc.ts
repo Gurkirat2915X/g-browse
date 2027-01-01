@@ -77,6 +77,20 @@ export interface PermissionEntry {
   decision: "allow" | "block";
 }
 
+export interface SitePermissionItem {
+  kind: string;
+  label: string;
+  decision: "allow" | "block";
+}
+
+export interface SiteMenuData {
+  origin: string;
+  host: string;
+  secure: boolean;
+  incognito: boolean;
+  permissions: SitePermissionItem[];
+}
+
 export interface PermissionPromptData {
   id: number;
   origin: string;
@@ -202,6 +216,13 @@ export type OutboundMessage =
   | { type: "island_popup_toggle" }
   | { type: "island_popup_close" }
   | { type: "island_media"; cmd: "play" | "pause" | "next" | "prev" }
+  | { type: "site_menu_toggle"; anchor_left: number }
+  | { type: "site_menu_close" }
+  | { type: "site_menu_set_permission"; origin: string; kind: string; decision: "allow" | "block" }
+  | { type: "site_menu_forget_permission"; origin: string; kind: string }
+  | { type: "site_menu_reset"; origin: string }
+  | { type: "request_site_menu" }
+  | { type: "open_settings_permissions" }
   | { type: "reveal_download"; id: number }
   | { type: "cancel_download"; id: number }
   | { type: "toggle_mute"; id: number }
@@ -265,6 +286,11 @@ declare global {
     __gbrowseInitialIncognito?: boolean;
     __gbrowseSetSettingsData?: (data: SettingsData) => void;
     __gbrowseSetPermissionPrompt?: (data: PermissionPromptData | null) => void;
+    __gbrowseSetSiteMenu?: (data: SiteMenuData | null) => void;
+    __gbrowseSetSiteMenuOpen?: (open: boolean) => void;
+    __gbrowseSetSettingsSection?: (section: string) => void;
+    __gbrowsePopupOpen?: () => void;
+    __gbrowsePopupClose?: () => void;
     __gbrowseSetGShieldState?: (state: GShieldState) => void;
     __gbrowseSetWhatsNew?: (state: WhatsNewState) => void;
     __gshieldSetLog?: (entries: GShieldLogEntry[]) => void;

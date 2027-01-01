@@ -68,6 +68,15 @@ pub fn kind_from_raw(raw: i32) -> &'static str {
     }
 }
 
+/// Stable, bounded identifier safe for storage and IPC (`letters/digits/-/_`).
+pub fn is_valid_kind(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn info_for_kind(kind: &str) -> PermissionInfo {
     let (label, action, note) = match kind {
         "microphone" => (
@@ -232,12 +241,7 @@ pub fn load_permissions(path: &Path) -> PermissionMap {
         };
         let mut entries = BTreeMap::new();
         for (kind, decision) in kinds {
-            if kind.is_empty()
-                || kind.len() > 64
-                || !kind
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
+            if !is_valid_kind(kind) {
                 continue;
             }
             let Some(decision) = decision.as_str().and_then(PermissionDecision::from_str) else {

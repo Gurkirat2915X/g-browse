@@ -1,6 +1,30 @@
 import { onCleanup, onMount } from "solid-js";
 import { postIpc, type OutboundMessage } from "./ipc";
 
+function popupSurface(): HTMLElement | null {
+  return document.querySelector<HTMLElement>(".popup-surface");
+}
+
+// Installed at module scope (before the host can show the popup WebView) so
+// the Rust host can replay enter/exit spring animations around visibility.
+if (typeof window !== "undefined") {
+  window.__gbrowsePopupOpen = () => {
+    const el = popupSurface();
+    if (!el) return;
+    el.classList.remove("popup-closing");
+    el.classList.remove("popup-entering");
+    // Force a reflow so the animation restarts even when already open.
+    void el.offsetWidth;
+    el.classList.add("popup-entering");
+  };
+  window.__gbrowsePopupClose = () => {
+    const el = popupSurface();
+    if (!el) return;
+    el.classList.remove("popup-entering");
+    el.classList.add("popup-closing");
+  };
+}
+
 export interface PopupShellOptions {
   /** IPC message posted when the popup asks the host to close it (Escape key or window blur). */
   closeMessage: OutboundMessage | (() => OutboundMessage);

@@ -1,4 +1,4 @@
-import { Show, createEffect, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import type { Accessor, Setter } from "solid-js";
 import { FindBar } from "./components/FindBar";
 import { NavBar } from "./components/NavBar";
@@ -8,6 +8,7 @@ import { postIpc, type NowPlayingData, type SuggestionItem, type TabRecord } fro
 
 const BASE_HEIGHT = 82;
 const FIND_HEIGHT = 38;
+const TOOLBAR_PANEL_EXIT_MS = 150;
 
 /**
  * Live toolbar state owned by toolbar-main.tsx. That module creates every
@@ -42,6 +43,7 @@ export interface ToolbarBridge {
   selectedSuggestion: Accessor<number>;
   setSelectedSuggestion: Setter<number>;
   activeDownloads: Accessor<number>;
+  siteMenuOpen: Accessor<boolean>;
   closeSuggestions: () => void;
   openFind: () => void;
   focusUrl: () => void;
@@ -51,19 +53,68 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   const bridge = props.bridge;
 
   let suggestTimer: ReturnType<typeof setTimeout> | undefined;
+  let findCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  let suggestCloseTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Presence state so Find / Suggestions keep their layout space while the
+  // spring exit animation plays (the toolbar WebView bounds shrink only after
+  // the closing frame finishes).
+  const [findMounted, setFindMounted] = createSignal(false);
+  const [findMotion, setFindMotion] = createSignal<"open" | "closing">("open");
+  const [displaySuggestions, setDisplaySuggestions] = createSignal<SuggestionItem[]>([]);
+  const [suggestionsMotion, setSuggestionsMotion] = createSignal<"open" | "closing">("open");
+
+  createEffect(() => {
+    const open = bridge.findOpen();
+    clearTimeout(findCloseTimer);
+    if (open) {
+      findCloseTimer = undefined;
+      setFindMounted(true);
+      setFindMotion("open");
+    } else if (findMounted()) {
+      setFindMotion("closing");
+      findCloseTimer = setTimeout(() => {
+        setFindMounted(false);
+        findCloseTimer = undefined;
+      }, TOOLBAR_PANEL_EXIT_MS);
+    }
+  });
+
+  createEffect(() => {
+    const items = bridge.suggestions();
+    clearTimeout(suggestCloseTimer);
+    if (items.length > 0) {
+      suggestCloseTimer = undefined;
+      setDisplaySuggestions(items);
+      setSuggestionsMotion("open");
+    } else if (displaySuggestions().length > 0) {
+      setSuggestionsMotion("closing");
+      suggestCloseTimer = setTimeout(() => {
+        setDisplaySuggestions([]);
+        suggestCloseTimer = undefined;
+      }, TOOLBAR_PANEL_EXIT_MS);
+    }
+  });
 
   // Automatically report exact toolbar height to Rust whenever overlays open/close.
   createEffect(() => {
     let height = BASE_HEIGHT;
-    if (bridge.findOpen()) height += FIND_HEIGHT;
-    const count = bridge.suggestions().length;
+    if (findMounted()) height += FIND_HEIGHT;
+    const count = displaySuggestions().length;
     if (count > 0) height += Math.min(count * 32 + 12, 204);
     postIpc({ type: "toolbar_height", height });
   });
 
+  const closeAllPopups = () => {
+    postIpc({ type: "gshield_popup_close" });
+    postIpc({ type: "downloads_popup_close" });
+    postIpc({ type: "island_popup_close" });
+    postIpc({ type: "site_menu_close" });
+  };
+
   const handleKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
-      postIpc({ type: "gshield_popup_close" });
+      closeAllPopups();
     }
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
@@ -127,9 +178,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   const handlePointerDown = (e: PointerEvent) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest('[data-popup-toggle="true"]')) return;
-    postIpc({ type: "gshield_popup_close" });
-    postIpc({ type: "downloads_popup_close" });
-    postIpc({ type: "island_popup_close" });
+    closeAllPopups();
   };
 
   onMount(() => {
@@ -145,6 +194,8 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
     window.removeEventListener("keydown", handleKeyDown);
     window.removeEventListener("pointerdown", handlePointerDown);
     clearTimeout(suggestTimer);
+    clearTimeout(findCloseTimer);
+    clearTimeout(suggestCloseTimer);
   });
 
   const handleUrlInput = (value: string) => {
@@ -229,6 +280,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
         nowPlaying={bridge.nowPlaying()}
         bands={bridge.bands()}
         activeDownloads={bridge.activeDownloads()}
+        siteMenuOpen={bridge.siteMenuOpen()}
         activeSuggestion={bridge.selectedSuggestion()}
         setInputRef={bridge.setUrlInput}
         onUrlInput={handleUrlInput}
@@ -259,6 +311,13 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
           bridge.setFindOpen(false);
           postIpc({ type: "island_popup_toggle" });
         }}
+        onToggleSiteMenu={(e) => {
+          e.stopPropagation();
+          bridge.closeSuggestions();
+          bridge.setFindOpen(false);
+          const anchorLeft = (e.currentTarget as HTMLElement).getBoundingClientRect().left;
+          postIpc({ type: "site_menu_toggle", anchor_left: anchorLeft });
+        }}
         onToggleDownloadsPanel={(e) => {
           e.stopPropagation();
           bridge.closeSuggestions();
@@ -273,25 +332,41 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
         onOpenSettings={() => postIpc({ type: "open_settings" })}
       />
 
-      <Show when={bridge.findOpen()}>
-        <FindBar
-          query={bridge.findQuery()}
-          setInputRef={bridge.setFindInput}
-          onInput={bridge.setFindQuery}
-          onFind={(backwards) => {
-            const q = bridge.findQuery();
-            if (q) postIpc({ type: "find", query: q, backwards });
+      <Show when={findMounted()}>
+        <div
+          class="motion-expand"
+          classList={{
+            "motion-open": findMotion() === "open",
+            "motion-closing": findMotion() === "closing",
           }}
-          onClose={() => bridge.setFindOpen(false)}
-        />
+        >
+          <FindBar
+            query={bridge.findQuery()}
+            setInputRef={bridge.setFindInput}
+            onInput={bridge.setFindQuery}
+            onFind={(backwards) => {
+              const q = bridge.findQuery();
+              if (q) postIpc({ type: "find", query: q, backwards });
+            }}
+            onClose={() => bridge.setFindOpen(false)}
+          />
+        </div>
       </Show>
 
-      <Show when={bridge.suggestions().length > 0}>
-        <Suggestions
-          items={bridge.suggestions()}
-          selectedIndex={bridge.selectedSuggestion()}
-          onPick={navigateTo}
-        />
+      <Show when={displaySuggestions().length > 0}>
+        <div
+          class="motion-expand"
+          classList={{
+            "motion-open": suggestionsMotion() === "open",
+            "motion-closing": suggestionsMotion() === "closing",
+          }}
+        >
+          <Suggestions
+            items={displaySuggestions()}
+            selectedIndex={bridge.selectedSuggestion()}
+            onPick={navigateTo}
+          />
+        </div>
       </Show>
     </div>
   );
