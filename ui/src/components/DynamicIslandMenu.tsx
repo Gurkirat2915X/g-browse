@@ -29,24 +29,43 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
     return 0.18 + clamped * 0.82;
   };
   return (
-    <div class="popup-surface relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[18px] border border-white/15 bg-[#0b0b0f] p-3.5 text-white shadow-2xl">
+    <div
+      class="popup-surface relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[18px] border p-3.5 text-white shadow-2xl"
+      style={{
+        background:
+          "linear-gradient(155deg, rgba(var(--np-accent-rgb, 139, 92, 246), 0.36) 0%, rgba(11, 11, 16, 0.94) 46%, rgba(7, 7, 11, 0.98) 100%)",
+        "border-color": "rgba(var(--np-accent-rgb, 139, 92, 246), 0.5)",
+        "box-shadow": "0 14px 44px rgba(var(--np-accent-rgb, 139, 92, 246), 0.32)",
+      }}
+    >
       {/* Blurred album-art ambient backdrop */}
       <Show when={props.data.artwork}>
         <img
           src={props.data.artwork}
           alt=""
           aria-hidden="true"
-          class="pointer-events-none absolute -inset-6 h-[calc(100%+48px)] w-[calc(100%+48px)] scale-125 object-cover opacity-55 blur-2xl saturate-150"
+          class="pointer-events-none absolute -inset-6 h-[calc(100%+48px)] w-[calc(100%+48px)] scale-125 object-cover opacity-45 blur-2xl saturate-150"
         />
       </Show>
-      <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/35 via-black/55 to-black/80" />
+      <div
+        class="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            "linear-gradient(180deg, rgba(var(--np-accent-rgb, 139, 92, 246), 0.16) 0%, rgba(0, 0, 0, 0.48) 46%, rgba(0, 0, 0, 0.82) 100%)",
+        }}
+      />
 
       {/* Top row: artwork, title/artist, waveform */}
       <div class="relative z-10 flex items-center gap-3">
         <Show
           when={props.data.artwork}
           fallback={
-            <div class="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-white/15 text-white/90 shadow-lg">
+            <div
+              class="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl text-white/90 shadow-lg"
+              style={{
+                background: "rgba(var(--np-accent-rgb, 139, 92, 246), 0.24)",
+              }}
+            >
               <Music size={22} stroke-width={2} />
             </div>
           }
@@ -54,7 +73,11 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
           <img
             src={props.data.artwork}
             alt=""
-            class="h-14 w-14 shrink-0 rounded-xl object-cover shadow-lg ring-1 ring-white/15"
+            class="h-14 w-14 shrink-0 rounded-xl object-cover shadow-lg"
+            style={{
+              "box-shadow":
+                "0 6px 20px rgba(var(--np-accent-rgb, 139, 92, 246), 0.45), 0 0 0 1px rgba(255, 255, 255, 0.14)",
+            }}
           />
         </Show>
 
@@ -67,11 +90,19 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
           </span>
         </div>
 
-        <span class="flex h-6 shrink-0 items-center gap-[2.5px] pl-1" aria-hidden="true">
+        <span
+          class="flex h-5 shrink-0 items-center gap-[5px] pl-1"
+          aria-hidden="true"
+          data-waveform-bars={MENU_BAND_COUNT}
+        >
           {Array.from({ length: MENU_BAND_COUNT }, (_, i) => (
             <span
-              class="h-6 w-[2.5px] origin-center rounded-full bg-white/90 transition-transform duration-75 ease-out"
-              style={{ transform: `scaleY(${barScale(i).toFixed(3)})` }}
+              class="h-4 w-[2px] origin-center rounded-full transition-transform duration-75 ease-out"
+              data-waveform-bar="true"
+              style={{
+                transform: `scaleY(${barScale(i).toFixed(3)})`,
+                background: "rgb(var(--np-accent-rgb, 139, 92, 246))",
+              }}
             />
           ))}
         </span>
@@ -104,7 +135,13 @@ export function DynamicIslandMenu(props: DynamicIslandMenuProps) {
 
           <button
             type="button"
-            class="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white text-black shadow-md transition-transform hover:scale-105 active:scale-95"
+            class="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-105 active:scale-95"
+            style={{
+              background: "rgb(var(--np-accent-rgb, 139, 92, 246))",
+              color: "var(--np-on-accent, #ffffff)",
+              "box-shadow":
+                "0 4px 18px rgba(var(--np-accent-rgb, 139, 92, 246), 0.5)",
+            }}
             title={props.data.is_playing ? "Pause" : "Play"}
             onClick={() => props.onMedia(props.data.is_playing ? "pause" : "play")}
           >

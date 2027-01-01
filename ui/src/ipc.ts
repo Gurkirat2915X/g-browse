@@ -38,7 +38,17 @@ export interface TabRecord {
 export interface SuggestionItem {
   url: string;
   title: string;
-  kind: "bookmark" | "history";
+  kind: "bookmark" | "history" | "web" | "search";
+  visits?: number;
+  last_visited?: number;
+  bookmarked?: boolean;
+  /** Query string represented by web/search rows. */
+  query?: string;
+}
+
+export interface WebSuggestionsPayload {
+  query: string;
+  items: string[];
 }
 
 export interface DownloadItem {
@@ -110,6 +120,7 @@ export interface SettingsData {
   permissions: PermissionEntry[];
   gshield_rules: number;
   downloads_dir: string;
+  search_suggestions?: boolean;
 }
 
 export interface GShieldFeatureToggles {
@@ -238,6 +249,7 @@ export type OutboundMessage =
   | { type: "remove_bookmark"; url: string }
   | { type: "remove_permission"; origin: string; kind: string }
   | { type: "clear_permissions" }
+  | { type: "set_search_suggestions"; enabled: boolean }
   | { type: "permission_decision"; id: number; decision: "allow" | "block" | "dismiss" }
   | { type: "request_permission_prompt" }
   | { type: "request_settings_data" }
@@ -299,7 +311,8 @@ declare global {
     __gbrowseSetAudioBands?: (bands: number[]) => void;
     __gbrowseFocusUrl?: () => void;
     __gbrowseOpenFind?: () => void;
-    __gbrowseSetSuggestions?: (items: SuggestionItem[]) => void;
+    __gbrowseSetSuggestions?: (items: SuggestionItem[], query?: string) => void;
+    __gbrowseSetWebSuggestions?: (payload: WebSuggestionsPayload) => void;
     __gbrowseSetDownloads?: (payload: DownloadsPayload) => void;
     __gbrowseSetActiveDownloads?: (count: number) => void;
     __gshieldUpdate?: (

@@ -1,6 +1,7 @@
 import { createSignal, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { DynamicIslandMenu } from "./components/DynamicIslandMenu";
+import { applyArtworkThemeFromUrl, resetArtTheme } from "./artTheme";
 import { postIpc, type NowPlayingData } from "./ipc";
 import { createPopupShell } from "./popupShell";
 import "./styles/theme.css";
@@ -23,8 +24,12 @@ function IslandPopupApp() {
   onMount(() => {
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
+    resetArtTheme();
     window.__gbrowseSetNowPlaying = (payload) => {
-      if (payload) setData(payload);
+      if (payload) {
+        setData(payload);
+        applyArtworkThemeFromUrl(payload.artwork);
+      }
     };
     window.__gbrowseSetAudioBands = (next) => {
       if (Array.isArray(next)) setBands(next);

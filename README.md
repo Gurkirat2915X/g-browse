@@ -53,7 +53,10 @@ Download the latest release from the [Releases page](https://github.com/Gurkirat
 - **Incognito Mode** — dedicated purple-themed private browsing windows that don't save history or cookies.
 - **Settings, History & Bookmarks** — built-in tab with live search, newest/oldest sorting, 20-per-page pagination, and individual entry removal.
 - **Built-in Updater** — checks GitHub Releases at most once every 24 hours on startup (with an on-demand check in Settings), verifies SHA-256 checksums, swaps the binary safely, and restarts automatically.
-- **SPA-aware address bar** — stays in sync across client-side `pushState`, `replaceState`, `popstate`, and `hashchange` navigations.
+- **SPA-aware address bar** — stays in sync across client-side `pushState`, `replaceState`, `popstate`, `hashchange`, and Navigation API navigations (including YouTube).
+- **Smart address bar suggestions** — ranked local matches across bookmarks and history (host/prefix, fuzzy, multi-word, visit/recency scoring, URL merging), highlighted title/URL, visit/bookmark metadata, keyboard/hover sync, Delete to remove history entries, a final Google Search row, and opt-in Google autocomplete in Settings → Privacy (off by default, disabled in Incognito).
+- **Artwork-themed media player** — the Dynamic Island popup and toolbar pill derive a live accent color from the album art, with six spaced, small waveform lines.
+- **Seamless active tab** — the selected tab blends continuously into the toolbar below without a divider line.
 
 ---
 

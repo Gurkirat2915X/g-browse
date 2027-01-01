@@ -1013,6 +1013,7 @@ impl TabManager {
                         | Some("remove_bookmark")
                         | Some("remove_permission")
                         | Some("clear_permissions")
+                        | Some("set_search_suggestions")
                         | Some("check_updates")
                         | Some("restart_to_update")
                         | Some("toggle_gshield_global")

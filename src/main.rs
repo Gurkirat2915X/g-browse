@@ -128,6 +128,57 @@ fn push_site_menu(
     Some(origin)
 }
 
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn parse_web_suggestions(raw: &[u8]) -> Vec<String> {
+    let Ok(Value::Array(root)) = serde_json::from_slice::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(list) = root.get(1).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in list {
+        let Some(s) = item.as_str() else {
+            continue;
+        };
+        let s = s.trim();
+        if s.is_empty() || s.len() > 120 || out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+            continue;
+        }
+        out.push(s.to_string());
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+fn fetch_web_suggestions(query: &str) -> Option<Vec<String>> {
+    let url = format!(
+        "https://suggestqueries.google.com/complete/search?client=firefox&hl=en&q={}",
+        percent_encode_query(query)
+    );
+    let (code, bytes) = updater::http_get_bytes(&url, 5).ok()?;
+    if !(200..300).contains(&code) {
+        return None;
+    }
+    let items = parse_web_suggestions(&bytes);
+    if items.is_empty() { None } else { Some(items) }
+}
+
 fn push_settings_section(manager: &TabManager, settings_file_url: &str, section: &str) {
     if let Ok(section_json) = serde_json::to_string(section) {
         let script = format!(
@@ -259,6 +310,10 @@ pub enum UserEvent {
     UpdateCheckResult(UpdateStatus),
     UpdateInstalled,
     WhatsNewUpdated,
+    WebSuggestions {
+        query: String,
+        items: Vec<String>,
+    },
     FullscreenChanged(bool),
     HideSplash,
     ClosePopups,
@@ -533,6 +588,7 @@ fn push_settings_data(
         "permissions": storage.permissions_json(),
         "gshield_rules": gshield.rules_count(),
         "downloads_dir": downloads_dir().to_string_lossy(),
+        "search_suggestions": storage.search_suggestions_enabled(),
     });
     let Ok(encoded) = serde_json::to_string(&payload) else {
         return;
@@ -844,6 +900,7 @@ fn main() -> wry::Result<()> {
     .build_as_child(&window)?;
     let _ = island_popup.set_visible(false);
     let mut island_popup_open = false;
+    let mut last_suggest_query: Option<String> = None;
 
     let sync_now_playing = |toolbar: &WebView,
                             island: &WebView,
@@ -1747,22 +1804,42 @@ fn main() -> wry::Result<()> {
                         }
                     }
                     Some("suggest") => {
-                        let query = value.get("query").and_then(Value::as_str).unwrap_or("");
+                        let query = value
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
                         let items: Vec<Value> = storage
-                            .suggest(query, 6)
+                            .suggest(query, 5)
                             .into_iter()
                             .map(|s| {
                                 json!({
                                     "url": s.url,
                                     "title": s.title,
                                     "kind": s.kind,
+                                    "visits": s.visits,
+                                    "last_visited": s.last_visited,
+                                    "bookmarked": s.bookmarked,
                                 })
                             })
                             .collect();
-                        if let Ok(encoded) = serde_json::to_string(&items) {
+                        last_suggest_query = Some(query.to_string());
+                        if let (Ok(encoded), Ok(query_json)) =
+                            (serde_json::to_string(&items), serde_json::to_string(query))
+                        {
                             let _ = toolbar.evaluate_script(&format!(
-                                "window.__gbrowseSetSuggestions({encoded});"
+                                "window.__gbrowseSetSuggestions && window.__gbrowseSetSuggestions({encoded}, {query_json});"
                             ));
+                        }
+                        if !query.is_empty() && !incognito && storage.search_suggestions_enabled() {
+                            let q = query.to_string();
+                            let proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                if let Some(items) = fetch_web_suggestions(&q) {
+                                    let _ =
+                                        proxy.send_event(UserEvent::WebSuggestions { query: q, items });
+                                }
+                            });
                         }
                     }
                     Some("find") => {
@@ -2171,6 +2248,14 @@ fn main() -> wry::Result<()> {
                         storage.clear_permissions(!incognito);
                         push_settings_data(&manager, &storage, &gshield, &settings_url);
                         refresh_site_menu!();
+                    }
+                    Some("set_search_suggestions") => {
+                        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool)
+                            && !incognito
+                        {
+                            storage.set_search_suggestions(enabled);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                        }
                     }
                     Some("toggle_mute") => {
                         if let Some(id) = value.get("id").and_then(Value::as_u64)
@@ -2771,6 +2856,19 @@ fn main() -> wry::Result<()> {
                 push_whats_new(&manager, &settings_url);
             }
 
+            Event::UserEvent(UserEvent::WebSuggestions { query, items }) => {
+                if !incognito
+                    && storage.search_suggestions_enabled()
+                    && last_suggest_query.as_deref() == Some(query.as_str())
+                    && let Ok(encoded) =
+                        serde_json::to_string(&json!({ "query": query, "items": items }))
+                {
+                    let _ = toolbar.evaluate_script(&format!(
+                        "window.__gbrowseSetWebSuggestions && window.__gbrowseSetWebSuggestions({encoded});"
+                    ));
+                }
+            }
+
             Event::UserEvent(UserEvent::UpdateInstalled) => {
                 if !incognito {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
@@ -3092,7 +3190,10 @@ fn main() -> wry::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_url, same_origin, trusted_spa_url, url_origin};
+    use super::{
+        normalize_url, parse_web_suggestions, percent_encode_query, same_origin, trusted_spa_url,
+        url_origin,
+    };
 
     const HOME: &str = "file:///C:/home.html";
     const SETTINGS: &str = "file:///C:/settings.html";
@@ -3117,6 +3218,21 @@ mod tests {
             url_origin("https://[::1]:8443/x"),
             Some(("https".into(), "::1".into(), 8443))
         );
+    }
+
+    #[test]
+    fn percent_encodes_suggest_queries() {
+        assert_eq!(percent_encode_query("rust book"), "rust+book");
+        assert_eq!(percent_encode_query("c++ & more"), "c%2B%2B+%26+more");
+    }
+
+    #[test]
+    fn parses_and_filters_web_suggestions() {
+        let raw = br#"["rust",["rust","rust book","Rust","rust-lang","", "  ", 42],"x"]"#;
+        let out = parse_web_suggestions(raw);
+        assert_eq!(out, vec!["rust", "rust book", "rust-lang"]);
+        assert!(parse_web_suggestions(b"not json").is_empty());
+        assert!(parse_web_suggestions(br#"["q"]"#).is_empty());
     }
 
     #[test]

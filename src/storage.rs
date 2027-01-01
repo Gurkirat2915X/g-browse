@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
@@ -97,6 +98,30 @@ pub struct HistoryEntry {
     pub title: String,
     pub visits: u64,
     pub last_visited: u64,
+    /// Precomputed lowercase title for fast suggestion scoring.
+    pub title_lower: String,
+    /// Precomputed lowercase URL for fast suggestion scoring.
+    pub url_lower: String,
+}
+
+impl HistoryEntry {
+    fn new(url: String, title: String, visits: u64, last_visited: u64) -> Self {
+        let title_lower = title.to_lowercase();
+        let url_lower = url.to_lowercase();
+        Self {
+            url,
+            title,
+            visits,
+            last_visited,
+            title_lower,
+            url_lower,
+        }
+    }
+
+    fn refresh_search_fields(&mut self) {
+        self.title_lower = self.title.to_lowercase();
+        self.url_lower = self.url.to_lowercase();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +129,24 @@ pub struct Bookmark {
     pub url: String,
     pub title: String,
     pub created_at: u64,
+    /// Precomputed lowercase title for fast suggestion scoring.
+    pub title_lower: String,
+    /// Precomputed lowercase URL for fast suggestion scoring.
+    pub url_lower: String,
+}
+
+impl Bookmark {
+    fn new(url: String, title: String, created_at: u64) -> Self {
+        let title_lower = title.to_lowercase();
+        let url_lower = url.to_lowercase();
+        Self {
+            url,
+            title,
+            created_at,
+            title_lower,
+            url_lower,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +154,9 @@ pub struct Suggestion {
     pub url: String,
     pub title: String,
     pub kind: &'static str, // "bookmark" or "history"
+    pub visits: u64,
+    pub last_visited: u64,
+    pub bookmarked: bool,
 }
 
 fn now_secs() -> u64 {
@@ -118,6 +164,134 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Lowercased, scheme/www/trailing-slash normalized URL text used for matching.
+fn normalize_for_match(raw: &str) -> String {
+    let mut s = raw.trim().to_lowercase();
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("www.") {
+        s = rest.to_string();
+    }
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// Lowercased host without scheme, userinfo, port, or leading `www.`.
+fn url_host_for_match(raw_lower: &str) -> String {
+    let rest = raw_lower
+        .strip_prefix("https://")
+        .or_else(|| raw_lower.strip_prefix("http://"))
+        .unwrap_or(raw_lower);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
+
+fn has_word_prefix(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut at_word_start = true;
+    for (idx, ch) in haystack.char_indices() {
+        if at_word_start && haystack[idx..].starts_with(needle) {
+            return true;
+        }
+        at_word_start = !ch.is_alphanumeric();
+    }
+    false
+}
+
+/// Fuzzy subsequence score (`gh` -> github, `ytb` -> youtube): all query
+/// characters must appear in order; denser, earlier matches score higher.
+fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> f64 {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.len() < 2 {
+        return 0.0;
+    }
+    let mut hay = haystack.chars().enumerate();
+    let mut first: Option<usize> = None;
+    let mut last = 0usize;
+    for nch in &needle_chars {
+        let mut found = false;
+        for (idx, hch) in hay.by_ref() {
+            if hch == *nch {
+                if first.is_none() {
+                    first = Some(idx);
+                }
+                last = idx;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return 0.0;
+        }
+    }
+    let start = first.unwrap_or(0);
+    let span = last.saturating_sub(start) + 1;
+    let density = needle_chars.len() as f64 / span as f64;
+    let mut score = 24.0 + density * 18.0;
+    if start == 0 {
+        score += 10.0;
+    }
+    score
+}
+
+fn token_score(token: &str, title_lower: &str, url_norm: &str, host: &str, host_stem: &str) -> f64 {
+    if token.is_empty() {
+        return 0.0;
+    }
+    let mut best: f64 = 0.0;
+
+    // Host/domain matches outrank path/title matches.
+    if host == token || host_stem == token {
+        best = best.max(200.0);
+    } else if let Some(rest) = host.strip_prefix(token)
+        && rest.starts_with('.')
+    {
+        best = best.max(175.0);
+    }
+    if url_norm.starts_with(token) {
+        best = best.max(140.0);
+    }
+    if has_word_prefix(url_norm, token) {
+        best = best.max(115.0);
+    }
+    if url_norm.contains(token) {
+        best = best.max(80.0);
+    }
+
+    if title_lower == token {
+        best = best.max(170.0);
+    }
+    if title_lower.starts_with(token) {
+        best = best.max(150.0);
+    }
+    if has_word_prefix(title_lower, token) {
+        best = best.max(125.0);
+    }
+    if title_lower.contains(token) {
+        best = best.max(90.0);
+    }
+
+    if best < 90.0 {
+        let fuzzy_title = fuzzy_subsequence_score(token, title_lower);
+        let fuzzy_url = fuzzy_subsequence_score(token, url_norm);
+        best = best.max(fuzzy_title).max(fuzzy_url * 0.9);
+    }
+    best
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -147,6 +321,7 @@ pub struct Storage {
     pub bookmarks: Vec<Bookmark>,
     permissions: Arc<Mutex<PermissionMap>>,
     persist_permissions: bool,
+    search_suggestions: bool,
     writer_tx: Option<Sender<(PathBuf, Value)>>,
     writer_handle: Option<JoinHandle<()>>,
 }
@@ -163,6 +338,17 @@ impl Storage {
             PermissionMap::new()
         } else {
             load_permissions(&dir.join("permissions.json"))
+        };
+        // Web search autocomplete is opt-in, off by default, and never enabled
+        // in Incognito windows.
+        let search_suggestions = if incognito {
+            false
+        } else {
+            fs::read_to_string(dir.join("preferences.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|val| val.get("search_suggestions").and_then(Value::as_bool))
+                .unwrap_or(false)
         };
 
         let (tx, rx) = mpsc::channel::<(PathBuf, Value)>();
@@ -181,9 +367,25 @@ impl Storage {
             bookmarks,
             permissions: Arc::new(Mutex::new(stored_permissions)),
             persist_permissions: !incognito,
+            search_suggestions,
             writer_tx: Some(tx),
             writer_handle,
         }
+    }
+
+    pub fn search_suggestions_enabled(&self) -> bool {
+        self.search_suggestions
+    }
+
+    /// Persists the opt-in web autocomplete preference. Incognito windows
+    /// ignore the change and always keep it disabled.
+    pub fn set_search_suggestions(&mut self, enabled: bool) {
+        if !self.persist_permissions {
+            self.search_suggestions = false;
+            return;
+        }
+        self.search_suggestions = enabled;
+        self.write_async("preferences.json", json!({ "search_suggestions": enabled }));
     }
 
     pub fn permission_handle(&self) -> Arc<Mutex<PermissionMap>> {
@@ -424,14 +626,15 @@ impl Storage {
             entry.last_visited = ts;
             if !title.trim().is_empty() {
                 entry.title = clean_title.to_string();
+                entry.refresh_search_fields();
             }
         } else {
-            self.history.push(HistoryEntry {
-                url: url.to_string(),
-                title: clean_title.to_string(),
-                visits: 1,
-                last_visited: ts,
-            });
+            self.history.push(HistoryEntry::new(
+                url.to_string(),
+                clean_title.to_string(),
+                1,
+                ts,
+            ));
         }
 
         self.history.sort_by_key(|e| Reverse(e.last_visited));
@@ -448,6 +651,7 @@ impl Storage {
             && entry.title != trimmed
         {
             entry.title = trimmed.to_string();
+            entry.refresh_search_fields();
             self.save_history();
         }
     }
@@ -521,56 +725,149 @@ impl Storage {
             } else {
                 title.trim().to_string()
             };
-            self.bookmarks.push(Bookmark {
-                url: url.to_string(),
-                title: clean_title,
-                created_at: now_secs(),
-            });
+            self.bookmarks
+                .push(Bookmark::new(url.to_string(), clean_title, now_secs()));
             self.save_bookmarks();
             true
         }
     }
 
+    /// Ranked local suggestions: bookmarks + history, merged by URL, scored by
+    /// host/title/URL relevance, fuzzy fallback, visit count, recency, and
+    /// bookmark status. Limits to `limit` best matches.
     pub fn suggest(&self, query: &str, limit: usize) -> Vec<Suggestion> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+        self.suggest_at(query, limit, now_secs())
+    }
+
+    fn suggest_at(&self, query: &str, limit: usize, now: u64) -> Vec<Suggestion> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let normalized_query = normalize_for_match(query);
+        let tokens: Vec<String> = normalized_query
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        if tokens.is_empty() {
             return Vec::new();
         }
 
-        let mut results = Vec::new();
-        let mut seen = Vec::new();
+        struct Candidate<'a> {
+            url: &'a str,
+            title: &'a str,
+            title_lower: &'a str,
+            url_lower: &'a str,
+            kind: &'static str,
+            visits: u64,
+            last_visited: u64,
+            bookmarked: bool,
+        }
+
+        let history_by_url: HashMap<&str, &HistoryEntry> =
+            self.history.iter().map(|h| (h.url.as_str(), h)).collect();
+        let mut seen_urls: HashSet<&str> = HashSet::new();
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
 
         for bm in &self.bookmarks {
-            if bm.url.to_lowercase().contains(&q) || bm.title.to_lowercase().contains(&q) {
-                seen.push(bm.url.clone());
-                results.push(Suggestion {
-                    url: bm.url.clone(),
-                    title: bm.title.clone(),
-                    kind: "bookmark",
-                });
-                if results.len() >= limit {
-                    return results;
-                }
-            }
-        }
-
-        for entry in &self.history {
-            if seen.iter().any(|u| u == &entry.url) {
+            if !seen_urls.insert(bm.url.as_str()) {
                 continue;
             }
-            if entry.url.to_lowercase().contains(&q) || entry.title.to_lowercase().contains(&q) {
-                results.push(Suggestion {
-                    url: entry.url.clone(),
-                    title: entry.title.clone(),
-                    kind: "history",
-                });
-                if results.len() >= limit {
-                    return results;
-                }
+            let hist = history_by_url.get(bm.url.as_str()).copied();
+            candidates.push(Candidate {
+                url: bm.url.as_str(),
+                title: bm.title.as_str(),
+                title_lower: bm.title_lower.as_str(),
+                url_lower: bm.url_lower.as_str(),
+                kind: "bookmark",
+                visits: hist.map_or(0, |h| h.visits),
+                last_visited: hist.map_or(0, |h| h.last_visited),
+                bookmarked: true,
+            });
+        }
+        for entry in &self.history {
+            if !seen_urls.insert(entry.url.as_str()) {
+                continue;
             }
+            candidates.push(Candidate {
+                url: entry.url.as_str(),
+                title: entry.title.as_str(),
+                title_lower: entry.title_lower.as_str(),
+                url_lower: entry.url_lower.as_str(),
+                kind: "history",
+                visits: entry.visits,
+                last_visited: entry.last_visited,
+                bookmarked: false,
+            });
         }
 
-        results
+        let mut scored: Vec<(f64, Suggestion)> = Vec::new();
+        for cand in candidates {
+            let url_norm = normalize_for_match(cand.url_lower);
+            let host = url_host_for_match(cand.url_lower);
+            let host_stem = host.split('.').next().unwrap_or(&host);
+
+            let mut token_total = 0.0;
+            let mut all_matched = true;
+            for token in &tokens {
+                let score = token_score(token, cand.title_lower, &url_norm, &host, host_stem);
+                if score <= 0.0 {
+                    all_matched = false;
+                    break;
+                }
+                token_total += score;
+            }
+            if !all_matched {
+                continue;
+            }
+
+            let mut relevance = token_total / tokens.len() as f64;
+            if tokens.len() > 1 {
+                relevance += 12.0;
+            }
+            if host == normalized_query || host_stem == normalized_query {
+                relevance += 80.0;
+            } else if url_norm.starts_with(&normalized_query) {
+                relevance += 45.0;
+            } else if cand.title_lower.starts_with(&normalized_query) {
+                relevance += 35.0;
+            } else if cand.title_lower.contains(&normalized_query) {
+                relevance += 20.0;
+            }
+
+            let bookmark_boost = if cand.bookmarked { 45.0 } else { 0.0 };
+            let visit_boost = (cand.visits as f64).ln_1p() * 8.0;
+            let recency_boost = if cand.last_visited > 0 {
+                let age_secs = now.saturating_sub(cand.last_visited) as f64;
+                14.0 * (-age_secs / (3.0 * 86_400.0)).exp()
+            } else {
+                0.0
+            };
+            let total = relevance + bookmark_boost + visit_boost + recency_boost;
+            scored.push((
+                total,
+                Suggestion {
+                    url: cand.url.to_string(),
+                    title: cand.title.to_string(),
+                    kind: cand.kind,
+                    visits: cand.visits,
+                    last_visited: cand.last_visited,
+                    bookmarked: cand.bookmarked,
+                },
+            ));
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.bookmarked.cmp(&a.1.bookmarked))
+                .then_with(|| b.1.last_visited.cmp(&a.1.last_visited))
+                .then_with(|| a.1.url.cmp(&b.1.url))
+        });
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, suggestion)| suggestion)
+            .collect()
     }
 
     fn save_history(&self) {
@@ -644,12 +941,7 @@ fn load_history(path: &PathBuf) -> Vec<HistoryEntry> {
                 .get("last_visited")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            Some(HistoryEntry {
-                url,
-                title,
-                visits,
-                last_visited,
-            })
+            Some(HistoryEntry::new(url, title, visits, last_visited))
         })
         .collect()
 }
@@ -670,11 +962,7 @@ fn load_bookmarks(path: &PathBuf) -> Vec<Bookmark> {
                 .unwrap_or(&url)
                 .to_string();
             let created_at = item.get("created_at").and_then(Value::as_u64).unwrap_or(0);
-            Some(Bookmark {
-                url,
-                title,
-                created_at,
-            })
+            Some(Bookmark::new(url, title, created_at))
         })
         .collect()
 }
@@ -701,26 +989,18 @@ mod tests {
             bookmarks,
             permissions: Arc::new(Mutex::new(PermissionMap::new())),
             persist_permissions: false,
+            search_suggestions: false,
             writer_tx: None,
             writer_handle: None,
         }
     }
 
     fn entry(url: &str, title: &str, visits: u64, last: u64) -> HistoryEntry {
-        HistoryEntry {
-            url: url.to_string(),
-            title: title.to_string(),
-            visits,
-            last_visited: last,
-        }
+        HistoryEntry::new(url.to_string(), title.to_string(), visits, last)
     }
 
     fn bookmark(url: &str, title: &str) -> Bookmark {
-        Bookmark {
-            url: url.to_string(),
-            title: title.to_string(),
-            created_at: 1,
-        }
+        Bookmark::new(url.to_string(), title.to_string(), 1)
     }
 
     #[test]
@@ -747,6 +1027,108 @@ mod tests {
         );
         let out = s.suggest("EXAMPLE", 1);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn suggest_ranks_host_prefix_fuzzy_multiword_and_normalizes() {
+        let now = 1_800_000_000u64;
+        let s = storage_with(
+            vec![
+                entry("https://github.com/features", "GitHub Features", 1, now),
+                entry("https://gitlab.com/", "GitLab", 1, now),
+                entry("https://www.youtube.com/", "YouTube", 1, now),
+                entry("https://example.com/rust-book", "The Rust Book", 1, now),
+                entry("https://example.com/book-rust", "Book of Rust", 1, now),
+            ],
+            vec![],
+        );
+        // Exact host/domain match ranks highest.
+        let out = s.suggest_at("github", 5, now);
+        assert_eq!(out[0].url, "https://github.com/features");
+        // Fuzzy subsequence fallback.
+        let out = s.suggest_at("gh", 5, now);
+        assert_eq!(out[0].url, "https://github.com/features");
+        let out = s.suggest_at("ytb", 5, now);
+        assert_eq!(out[0].url, "https://www.youtube.com/");
+        // Multi-word queries match tokens in any order.
+        let out = s.suggest_at("rust book", 5, now);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "The Rust Book");
+        // www / scheme / trailing slash normalization.
+        let out = s.suggest_at("www.youtube.com/", 5, now);
+        assert_eq!(out[0].url, "https://www.youtube.com/");
+        let out = s.suggest_at("https://www.youtube.com/", 5, now);
+        assert_eq!(out[0].url, "https://www.youtube.com/");
+    }
+
+    #[test]
+    fn suggest_merges_bookmarks_and_uses_history_signals() {
+        let now = 1_800_000_000u64;
+        let s = storage_with(
+            vec![
+                entry("https://example.com/alpha/book", "Alpha", 1, now - 60),
+                entry("https://example.com/alpha/hot", "Alpha", 12, now - 60),
+                entry(
+                    "https://example.com/alpha/old",
+                    "Alpha",
+                    1,
+                    now - 30 * 86_400,
+                ),
+            ],
+            vec![bookmark("https://example.com/alpha/book", "Alpha")],
+        );
+        let out = s.suggest_at("alpha", 5, now);
+        assert_eq!(out.len(), 3, "duplicate bookmark+history URL is merged");
+        let book = out
+            .iter()
+            .find(|x| x.url == "https://example.com/alpha/book")
+            .unwrap();
+        assert_eq!(book.kind, "bookmark");
+        assert!(book.bookmarked);
+        assert_eq!(book.visits, 1, "merged history stats are kept");
+        // Higher visits + recency beat an old low-visit entry.
+        let hot = out.iter().position(|x| x.url.ends_with("/hot")).unwrap();
+        let old = out.iter().position(|x| x.url.ends_with("/old")).unwrap();
+        assert!(hot < old, "recent + visited ranks above stale history");
+        assert_eq!(out[hot].visits, 12);
+    }
+
+    #[test]
+    fn web_suggestions_preference_persists_only_when_allowed() {
+        let dir = std::env::temp_dir().join(format!("g-browse-prefs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut s = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: true,
+            search_suggestions: false,
+            writer_tx: None,
+            writer_handle: None,
+        };
+        assert!(!s.search_suggestions_enabled());
+        s.set_search_suggestions(true);
+        assert!(s.search_suggestions_enabled());
+        let raw = fs::read_to_string(dir.join("preferences.json")).unwrap();
+        assert!(raw.contains("\"search_suggestions\": true"));
+
+        let mut incognito = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: false,
+            search_suggestions: false,
+            writer_tx: None,
+            writer_handle: None,
+        };
+        incognito.set_search_suggestions(true);
+        assert!(!incognito.search_suggestions_enabled());
+        let raw_after = fs::read_to_string(dir.join("preferences.json")).unwrap();
+        assert_eq!(raw, raw_after, "incognito never rewrites preferences");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -830,6 +1212,7 @@ mod tests {
             bookmarks: vec![],
             permissions: Arc::new(Mutex::new(PermissionMap::new())),
             persist_permissions: false,
+            search_suggestions: false,
             writer_tx: None,
             writer_handle: None,
         };

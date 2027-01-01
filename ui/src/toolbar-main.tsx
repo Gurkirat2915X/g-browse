@@ -1,12 +1,14 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { ToolbarApp, type ToolbarBridge } from "./ToolbarApp";
+import { applyArtworkThemeFromUrl, resetArtTheme } from "./artTheme";
 import {
   postIpc,
   type NowPlayingData,
   type SuggestionItem,
   type TabItem,
   type TabRecord,
+  type WebSuggestionsPayload,
 } from "./ipc";
 import "./styles/theme.css";
 import "./styles/toolbar.css";
@@ -73,6 +75,12 @@ const [findOpen, setFindOpen] = createSignal(false);
 const [findQuery, setFindQuery] = createSignal("");
 
 const [suggestions, setSuggestions] = createSignal<SuggestionItem[]>([]);
+const [localSuggestionsQuery, setLocalSuggestionsQuery] = createSignal("");
+const [suggestQuery, setSuggestQuery] = createSignal("");
+const [webSuggestions, setWebSuggestions] = createSignal<WebSuggestionsPayload>({
+  query: "",
+  items: [],
+});
 const [selectedSuggestion, setSelectedSuggestion] = createSignal(-1);
 
 const [activeDownloads, setActiveDownloads] = createSignal(0);
@@ -99,7 +107,18 @@ const tabRecords = new Map<number, TabRecord>();
 
 const closeSuggestions = () => {
   setSuggestions([]);
+  setLocalSuggestionsQuery("");
+  setWebSuggestions({ query: "", items: [] });
+  setSuggestQuery("");
   setSelectedSuggestion(-1);
+};
+
+const clearWebSuggestions = () => {
+  setWebSuggestions({ query: "", items: [] });
+};
+
+const removeLocalSuggestion = (url: string) => {
+  setSuggestions((prev) => prev.filter((item) => item.url !== url));
 };
 
 const openFind = () => {
@@ -137,6 +156,12 @@ const bridge: ToolbarBridge = {
   findQuery,
   setFindQuery,
   suggestions,
+  localSuggestionsQuery,
+  suggestQuery,
+  setSuggestQuery,
+  webSuggestions,
+  clearWebSuggestions,
+  removeLocalSuggestion,
   selectedSuggestion,
   setSelectedSuggestion,
   activeDownloads,
@@ -228,13 +253,40 @@ window.__gbrowseSetIncognito = (on) => {
 window.__gbrowseFocusUrl = focusUrl;
 window.__gbrowseOpenFind = openFind;
 
-window.__gbrowseSetSuggestions = (items) => {
-  if (document.activeElement !== urlInputEl || !items?.length) {
+window.__gbrowseSetSuggestions = (items, query) => {
+  const current = urlInputEl?.value.trim() ?? "";
+  if (document.activeElement !== urlInputEl) {
     closeSuggestions();
     return;
   }
-  setSuggestions(items);
-  setSelectedSuggestion(-1);
+  const q = typeof query === "string" ? query : current;
+  if (typeof query === "string" && q !== current) return;
+  if (Array.isArray(items) && items.length > 0) {
+    setSuggestions(items);
+    setSelectedSuggestion(-1);
+  } else {
+    setSuggestions([]);
+  }
+  setLocalSuggestionsQuery(q);
+};
+
+window.__gbrowseSetWebSuggestions = (payload) => {
+  if (
+    !payload ||
+    typeof payload.query !== "string" ||
+    !Array.isArray(payload.items) ||
+    document.activeElement !== urlInputEl
+  ) {
+    return;
+  }
+  const current = urlInputEl?.value.trim() ?? "";
+  if (payload.query !== current || payload.query !== suggestQuery()) return;
+  setWebSuggestions({
+    query: payload.query,
+    items: payload.items
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .slice(0, 8),
+  });
 };
 
 window.__gbrowseSetActiveDownloads = (count) => {
@@ -246,8 +298,12 @@ window.__gshieldUpdate = (enabled, count) => {
   setGshieldCount(count || 0);
 };
 
+resetArtTheme();
 window.__gbrowseSetNowPlaying = (payload) => {
-  if (payload) setNowPlaying(payload);
+  if (payload) {
+    setNowPlaying(payload);
+    applyArtworkThemeFromUrl(payload.artwork);
+  }
 };
 
 window.__gbrowseSetAudioBands = (next) => {

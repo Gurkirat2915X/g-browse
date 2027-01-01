@@ -1,10 +1,16 @@
-import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { Accessor, Setter } from "solid-js";
 import { FindBar } from "./components/FindBar";
 import { NavBar } from "./components/NavBar";
 import { Suggestions } from "./components/Suggestions";
 import { TabStrip } from "./components/TabStrip";
-import { postIpc, type NowPlayingData, type SuggestionItem, type TabRecord } from "./ipc";
+import {
+  postIpc,
+  type NowPlayingData,
+  type SuggestionItem,
+  type TabRecord,
+  type WebSuggestionsPayload,
+} from "./ipc";
 
 const BASE_HEIGHT = 82;
 const FIND_HEIGHT = 38;
@@ -40,6 +46,12 @@ export interface ToolbarBridge {
   findQuery: Accessor<string>;
   setFindQuery: Setter<string>;
   suggestions: Accessor<SuggestionItem[]>;
+  localSuggestionsQuery: Accessor<string>;
+  suggestQuery: Accessor<string>;
+  setSuggestQuery: (query: string) => void;
+  webSuggestions: Accessor<WebSuggestionsPayload>;
+  clearWebSuggestions: () => void;
+  removeLocalSuggestion: (url: string) => void;
   selectedSuggestion: Accessor<number>;
   setSelectedSuggestion: Setter<number>;
   activeDownloads: Accessor<number>;
@@ -64,6 +76,54 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   const [displaySuggestions, setDisplaySuggestions] = createSignal<SuggestionItem[]>([]);
   const [suggestionsMotion, setSuggestionsMotion] = createSignal<"open" | "closing">("open");
 
+  const googleSearchUrl = (query: string) =>
+    `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+
+  // Merge ranked local results + optional web suggestions + explicit search row,
+  // capped at 6 total rows (5 suggestions + final Search Google row).
+  const composedSuggestions = createMemo<SuggestionItem[]>(() => {
+    const q = bridge.suggestQuery().trim();
+    if (!q) return [];
+    const local =
+      bridge.localSuggestionsQuery() === q ? bridge.suggestions() : [];
+    const web =
+      bridge.webSuggestions().query === q ? bridge.webSuggestions().items : [];
+    const out: SuggestionItem[] = [];
+    for (const item of local) {
+      if (out.length >= 5) break;
+      out.push({ ...item, bookmarked: item.bookmarked || item.kind === "bookmark" });
+    }
+    const seen = new Set(out.map((item) => (item.title || item.url).trim().toLowerCase()));
+    for (const text of web) {
+      if (out.length >= 5) break;
+      const trimmed = text.trim();
+      const key = trimmed.toLowerCase();
+      if (!trimmed || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        url: googleSearchUrl(trimmed),
+        title: trimmed,
+        kind: "web",
+        query: trimmed,
+      });
+    }
+    out.push({
+      url: googleSearchUrl(q),
+      title: q,
+      kind: "search",
+      query: q,
+    });
+    return out.slice(0, 6);
+  });
+
+  createEffect(() => {
+    const len = composedSuggestions().length;
+    const selected = bridge.selectedSuggestion();
+    if (selected >= len) {
+      bridge.setSelectedSuggestion(len > 0 ? len - 1 : -1);
+    }
+  });
+
   createEffect(() => {
     const open = bridge.findOpen();
     clearTimeout(findCloseTimer);
@@ -81,7 +141,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   });
 
   createEffect(() => {
-    const items = bridge.suggestions();
+    const items = composedSuggestions();
     clearTimeout(suggestCloseTimer);
     if (items.length > 0) {
       suggestCloseTimer = undefined;
@@ -97,11 +157,12 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   });
 
   // Automatically report exact toolbar height to Rust whenever overlays open/close.
+  // Each suggestion row is 38px + 2px gap; container padding is 8px.
   createEffect(() => {
     let height = BASE_HEIGHT;
     if (findMounted()) height += FIND_HEIGHT;
     const count = displaySuggestions().length;
-    if (count > 0) height += Math.min(count * 32 + 12, 204);
+    if (count > 0) height += Math.min(count * 40 + 8, 248);
     postIpc({ type: "toolbar_height", height });
   });
 
@@ -207,6 +268,9 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
       bridge.closeSuggestions();
       return;
     }
+    bridge.setSuggestQuery(trimmed);
+    bridge.clearWebSuggestions();
+    bridge.setSelectedSuggestion(-1);
     suggestTimer = setTimeout(() => {
       postIpc({ type: "suggest", query: trimmed });
     }, 80);
@@ -221,7 +285,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   };
 
   const handleUrlSubmit = () => {
-    const items = bridge.suggestions();
+    const items = composedSuggestions();
     const sel = bridge.selectedSuggestion();
     if (sel >= 0 && items[sel]) {
       navigateTo(items[sel].url);
@@ -234,21 +298,36 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
     }
   };
 
+  const deleteSelectedHistorySuggestion = () => {
+    const items = composedSuggestions();
+    const sel = bridge.selectedSuggestion();
+    const item = sel >= 0 ? items[sel] : undefined;
+    if (!item || item.kind !== "history") return false;
+    bridge.removeLocalSuggestion(item.url);
+    postIpc({ type: "remove_history", url: item.url });
+    const remaining = items.length - 1;
+    bridge.setSelectedSuggestion(remaining > 0 ? Math.min(sel, remaining - 1) : -1);
+    return true;
+  };
+
   const handleUrlKeyDown = (e: KeyboardEvent) => {
-    const items = bridge.suggestions();
-    if (!items.length) {
-      if (e.key === "Escape") bridge.urlInput()?.blur();
+    const items = composedSuggestions();
+    if (e.key === "Escape") {
+      bridge.closeSuggestions();
+      bridge.urlInput()?.blur();
       return;
     }
+    if (!items.length) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       bridge.setSelectedSuggestion((prev) => (prev + 1) % items.length);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      bridge.setSelectedSuggestion((prev) => (prev - 1 + items.length) % items.length);
-    } else if (e.key === "Escape") {
-      bridge.closeSuggestions();
-      bridge.urlInput()?.blur();
+      bridge.setSelectedSuggestion((prev) => (prev <= 0 ? items.length - 1 : prev - 1));
+    } else if (e.key === "Delete") {
+      if (deleteSelectedHistorySuggestion()) {
+        e.preventDefault();
+      }
     }
   };
 
@@ -364,7 +443,15 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
           <Suggestions
             items={displaySuggestions()}
             selectedIndex={bridge.selectedSuggestion()}
+            query={bridge.suggestQuery()}
             onPick={navigateTo}
+            onHover={(index) => bridge.setSelectedSuggestion(index)}
+            onDelete={(item) => {
+              if (item.kind === "history") {
+                bridge.removeLocalSuggestion(item.url);
+                postIpc({ type: "remove_history", url: item.url });
+              }
+            }}
           />
         </div>
       </Show>

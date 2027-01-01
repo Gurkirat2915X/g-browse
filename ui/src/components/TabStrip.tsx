@@ -184,10 +184,13 @@ export function TabStrip(props: TabStripProps) {
 
   return (
     <div
-      class="flex h-[38px] items-center gap-1.5 border-b border-border-soft bg-bg-strip pl-2"
+      class="relative flex h-[38px] items-center gap-1.5 bg-bg-strip pl-2"
       onMouseDown={handleStripMouseDown}
       onDblClick={handleStripDblClick}
     >
+      {/* Bottom divider drawn behind tabs; the active tab overlaps it so it
+          blends seamlessly into the toolbar below. */}
+      <div class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-px bg-border-soft" aria-hidden="true" />
       <div
         class="inline-flex shrink-0 items-center pr-1.5 pl-0.5 [&_svg]:block [&_svg]:h-[22px] [&_svg]:w-[22px]"
         title={props.incognito ? "G-browse Incognito" : "G-browse"}
@@ -218,9 +221,9 @@ export function TabStrip(props: TabStripProps) {
                 aria-selected={isActive() ? "true" : "false"}
                 tabIndex={isActive() ? 0 : -1}
                 draggable={true}
-                class="flex h-[30px] min-w-[110px] max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg border border-b-0 pr-2 pl-2.5 text-xs transition-colors"
+                class="relative flex h-[30px] min-w-[110px] max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg border border-b-0 pr-2 pl-2.5 text-xs transition-colors"
                 classList={{
-                  "border-border bg-bg-nav text-text-strong": isActive(),
+                  "z-20 border-border bg-bg-nav text-text-strong": isActive(),
                   "border-transparent bg-bg-tab text-text-muted hover:bg-bg-tab-hover hover:text-text-strong":
                     !isActive(),
                   "border-l-2 border-l-accent": dragOverId() === tab.id && draggedId() !== tab.id,

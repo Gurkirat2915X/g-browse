@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  EyeOff,
   FolderOpen,
   History,
   Lock,
@@ -30,7 +31,14 @@ import {
   type WhatsNewState,
 } from "./ipc";
 
-type Section = "settings" | "gshield" | "permissions" | "history" | "bookmarks" | "whatsnew";
+type Section =
+  | "settings"
+  | "gshield"
+  | "permissions"
+  | "privacy"
+  | "history"
+  | "bookmarks"
+  | "whatsnew";
 const PAGE_SIZE = 20;
 const FALLBACK_VERSION = "0.2.0";
 
@@ -240,7 +248,15 @@ export function SettingsApp() {
     permissions: [],
     gshield_rules: 0,
     downloads_dir: "",
+    search_suggestions: false,
   });
+  const incognito = () => document.documentElement.dataset.incognito === "true";
+  const toggleSearchSuggestions = () => {
+    if (incognito()) return;
+    const enabled = !(data().search_suggestions ?? false);
+    setData((prev) => ({ ...prev, search_suggestions: enabled }));
+    postIpc({ type: "set_search_suggestions", enabled });
+  };
   const [update, setUpdate] = createSignal<UpdateState>({ status: "idle" });
   const [gshieldState, setGShieldState] = createSignal<GShieldState | null>(null);
   const [whatsNew, setWhatsNew] = createSignal<WhatsNewState | null>(null);
@@ -307,6 +323,7 @@ export function SettingsApp() {
         next === "settings" ||
         next === "gshield" ||
         next === "permissions" ||
+        next === "privacy" ||
         next === "history" ||
         next === "bookmarks" ||
         next === "whatsnew"
@@ -344,6 +361,10 @@ export function SettingsApp() {
         <button type="button" class={navBtnClass(section() === "permissions")} onClick={() => setSection("permissions")}>
           <Lock size={15} stroke-width={2} />
           Permissions
+        </button>
+        <button type="button" class={navBtnClass(section() === "privacy")} onClick={() => setSection("privacy")}>
+          <EyeOff size={15} stroke-width={2} />
+          Privacy
         </button>
         <button type="button" class={navBtnClass(section() === "history")} onClick={() => setSection("history")}>
           <History size={15} stroke-width={2} />
@@ -487,6 +508,50 @@ export function SettingsApp() {
 
         <Show when={section() === "whatsnew"}>
           <WhatsNewPage state={whatsNew} />
+        </Show>
+
+        <Show when={section() === "privacy"}>
+          <div class="flex items-center justify-between gap-3">
+            <h1 class="text-[22px] font-bold text-text-strong">Privacy</h1>
+          </div>
+          <div class="overflow-hidden rounded-xl border border-border bg-bg-panel">
+            <div class="flex items-center justify-between gap-3 px-4 py-3.5">
+              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span class="text-[13px] font-semibold text-text-strong">
+                  Search suggestions
+                </span>
+                <span class="text-[11px] leading-relaxed text-text-muted">
+                  Fetch Google autocomplete suggestions while typing in the address bar.
+                  Off by default; local history and bookmark matches always work offline.
+                  {incognito() ? " Disabled in Incognito windows." : ""}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={data().search_suggestions ? "true" : "false"}
+                aria-label="Web search suggestions"
+                title={
+                  incognito()
+                    ? "Unavailable in Incognito"
+                    : "Toggle Google search suggestions"
+                }
+                disabled={incognito()}
+                class="site-switch relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none p-0 disabled:cursor-default disabled:opacity-45"
+                onClick={toggleSearchSuggestions}
+              >
+                <span
+                  class="motion-switch-knob absolute top-[3px] left-[3px] h-[18px] w-[18px] rounded-full bg-white shadow"
+                  style={{ "--switch-travel": "20px" }}
+                />
+              </button>
+            </div>
+          </div>
+          <div class="rounded-xl border border-border bg-bg-panel px-4 py-3.5 text-[11px] leading-relaxed text-text-muted">
+            When enabled, partial queries are sent to Google's autocomplete service
+            (suggestqueries.google.com). Local bookmark and history suggestions never leave your
+            device, and web suggestions are never fetched in Incognito windows.
+          </div>
         </Show>
 
         <Show when={section() === "history"}>
