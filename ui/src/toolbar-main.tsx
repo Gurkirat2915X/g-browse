@@ -56,8 +56,8 @@ const [incognito, setIncognito] = createSignal(false);
 const [canGoBack, setCanGoBack] = createSignal(false);
 const [canGoForward, setCanGoForward] = createSignal(false);
 
-const [gblockEnabled, setGblockEnabled] = createSignal(true);
-const [gblockCount, setGblockCount] = createSignal(0);
+const [gshieldEnabled, setGshieldEnabled] = createSignal(true);
+const [gshieldCount, setGshieldCount] = createSignal(0);
 const [nowPlaying, setNowPlaying] = createSignal<NowPlayingData>({
   is_playing: false,
   tab_id: 0,
@@ -91,7 +91,7 @@ const closeSuggestions = () => {
 
 const openFind = () => {
   closeSuggestions();
-  postIpc({ type: "gblock_popup_close" });
+  postIpc({ type: "gshield_popup_close" });
   setFindOpen(true);
   setTimeout(() => {
     findInputEl?.focus();
@@ -114,8 +114,8 @@ const bridge: ToolbarBridge = {
   incognito,
   canGoBack,
   canGoForward,
-  gblockEnabled,
-  gblockCount,
+  gshieldEnabled,
+  gshieldCount,
   nowPlaying,
   bands,
   findOpen,
@@ -206,9 +206,9 @@ window.__gbrowseSetActiveDownloads = (count) => {
   setActiveDownloads(count || 0);
 };
 
-window.__gblockUpdate = (enabled, count) => {
-  setGblockEnabled(Boolean(enabled));
-  setGblockCount(count || 0);
+window.__gshieldUpdate = (enabled, count) => {
+  setGshieldEnabled(Boolean(enabled));
+  setGshieldCount(count || 0);
 };
 
 window.__gbrowseSetNowPlaying = (payload) => {

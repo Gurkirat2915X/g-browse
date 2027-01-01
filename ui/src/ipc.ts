@@ -70,10 +70,10 @@ export interface BookmarkItem {
 
 export interface SettingsData {
   version?: string;
-  gblock_enabled?: boolean;
+  gshield_enabled?: boolean;
   history: HistoryItem[];
   bookmarks: BookmarkItem[];
-  gblock_rules: number;
+  gshield_rules: number;
   downloads_dir: string;
 }
 
@@ -109,9 +109,9 @@ export type OutboundMessage =
   | { type: "next_tab" }
   | { type: "prev_tab" }
   | { type: "toggle_bookmark" }
-  | { type: "toggle_gblock" }
-  | { type: "gblock_popup_toggle" }
-  | { type: "gblock_popup_close" }
+  | { type: "toggle_gshield" }
+  | { type: "gshield_popup_toggle" }
+  | { type: "gshield_popup_close" }
   | { type: "downloads_popup_toggle" }
   | { type: "downloads_popup_close" }
   | { type: "island_popup_toggle" }
@@ -134,7 +134,7 @@ export type OutboundMessage =
   | { type: "request_toolbar_state" }
   | { type: "check_updates" }
   | { type: "restart_to_update" }
-  | { type: "toggle_gblock_global" }
+  | { type: "toggle_gshield_global" }
   | { type: "open_filters" }
   | { type: "suggest"; query: string }
   | { type: "find"; query: string; backwards: boolean }
@@ -164,7 +164,7 @@ declare global {
     __gbrowseSetSuggestions?: (items: SuggestionItem[]) => void;
     __gbrowseSetDownloads?: (payload: DownloadsPayload) => void;
     __gbrowseSetActiveDownloads?: (count: number) => void;
-    __gblockUpdate?: (
+    __gshieldUpdate?: (
       enabled: boolean,
       count: number,
       host?: string,

@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod adblock;
+mod gshield;
 mod audio_meter;
 mod downloads;
 mod media;
@@ -21,7 +21,7 @@ use tao::{
 };
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
-use adblock::GBlockEngine;
+use gshield::GShieldEngine;
 use audio_meter::{AudioMeter, BAND_COUNT};
 use downloads::{DownloadManager, DownloadOps, reveal_in_explorer};
 use media::{MediaCommand, MediaController};
@@ -33,8 +33,8 @@ use tabs::TabManager;
 use updater::{CURRENT_VERSION, UpdateStatus};
 
 const BASE_TOOLBAR_HEIGHT: f64 = 82.0;
-const GBLOCK_POPUP_WIDTH: f64 = 296.0;
-const GBLOCK_POPUP_HEIGHT: f64 = 264.0;
+const GSHIELD_POPUP_WIDTH: f64 = 296.0;
+const GSHIELD_POPUP_HEIGHT: f64 = 264.0;
 const DOWNLOADS_POPUP_WIDTH: f64 = 330.0;
 const DOWNLOADS_POPUP_HEIGHT: f64 = 320.0;
 const ISLAND_POPUP_WIDTH: f64 = 324.0;
@@ -48,11 +48,11 @@ fn island_popup_rect(window_width: f64, toolbar_height: f64) -> Rect {
     }
 }
 
-fn gblock_popup_rect(window_width: f64, toolbar_height: f64) -> Rect {
-    let x = (window_width - GBLOCK_POPUP_WIDTH - 10.0).max(8.0);
+fn gshield_popup_rect(window_width: f64, toolbar_height: f64) -> Rect {
+    let x = (window_width - GSHIELD_POPUP_WIDTH - 10.0).max(8.0);
     Rect {
         position: LogicalPosition::new(x, toolbar_height + 4.0).into(),
-        size: LogicalSize::new(GBLOCK_POPUP_WIDTH, GBLOCK_POPUP_HEIGHT).into(),
+        size: LogicalSize::new(GSHIELD_POPUP_WIDTH, GSHIELD_POPUP_HEIGHT).into(),
     }
 }
 
@@ -96,7 +96,7 @@ pub enum UserEvent {
         url: String,
         path: std::path::PathBuf,
     },
-    AdBlocked {
+    GShieldBlocked {
         tab_id: u64,
     },
     OpenInNewTab(String),
@@ -176,10 +176,10 @@ pub fn content_rect(width: f64, height: f64, toolbar_height: f64) -> Rect {
 
 fn sync_toolbar(
     toolbar: &WebView,
-    gblock_popup: &WebView,
+    gshield_popup: &WebView,
     manager: &TabManager,
     storage: &Storage,
-    gblock: &GBlockEngine,
+    gshield: &GShieldEngine,
     home_file_url: &str,
     settings_file_url: &str,
 ) {
@@ -214,7 +214,7 @@ fn sync_toolbar(
             "false"
         };
         let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetNavState({back}, {fwd});"));
-        let shield_enabled = if on_home || on_settings || gblock.is_site_enabled(&active.url) {
+        let shield_enabled = if on_home || on_settings || gshield.is_site_enabled(&active.url) {
             "true"
         } else {
             "false"
@@ -225,30 +225,30 @@ fn sync_toolbar(
         } else if on_settings {
             "G-browse settings".to_string()
         } else {
-            adblock::extract_host(&active.url).unwrap_or_else(|| "this site".to_string())
+            gshield::extract_host(&active.url).unwrap_or_else(|| "this site".to_string())
         };
         let host_json = serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".to_string());
-        let rules_count = gblock.rules_count();
+        let rules_count = gshield.rules_count();
         let script = format!(
-            "window.__gblockUpdate({shield_enabled}, {blocked}, {host_json}, {rules_count});"
+            "window.__gshieldUpdate({shield_enabled}, {blocked}, {host_json}, {rules_count});"
         );
         let _ = toolbar.evaluate_script(&script);
-        let _ = gblock_popup.evaluate_script(&script);
+        let _ = gshield_popup.evaluate_script(&script);
     }
 }
 
 fn push_settings_data(
     manager: &TabManager,
     storage: &Storage,
-    gblock: &GBlockEngine,
+    gshield: &GShieldEngine,
     settings_file_url: &str,
 ) {
     let payload = json!({
         "version": CURRENT_VERSION,
-        "gblock_enabled": gblock.is_global_enabled(),
+        "gshield_enabled": gshield.is_global_enabled(),
         "history": storage.history_json(),
         "bookmarks": storage.bookmarks_json(),
-        "gblock_rules": gblock.rules_count(),
+        "gshield_rules": gshield.rules_count(),
         "downloads_dir": downloads_dir().to_string_lossy(),
     });
     let Ok(encoded) = serde_json::to_string(&payload) else {
@@ -268,18 +268,18 @@ fn push_settings_data(
     }
 }
 
-/// Pushes the live G-block state into every open tab so the injected
+/// Pushes the live G-Shield state into every open tab so the injected
 /// cosmetic/scriptlet layers honor site & global toggles immediately —
 /// they only see the state baked in at webview creation time.
-fn push_gblock_state_to_tabs(manager: &TabManager, gblock: &GBlockEngine) {
+fn push_gshield_state_to_tabs(manager: &TabManager, gshield: &GShieldEngine) {
     #[cfg(target_os = "windows")]
     for tab in &manager.tabs {
         if let Some(wv) = &tab.webview {
-            adblock::windows::push_tab_state(wv, gblock.is_site_enabled(&tab.url));
+            gshield::windows::push_tab_state(wv, gshield.is_site_enabled(&tab.url));
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (manager, gblock);
+    let _ = (manager, gshield);
 }
 
 fn main() -> wry::Result<()> {
@@ -350,20 +350,20 @@ fn main() -> wry::Result<()> {
         })
         .build_as_child(&window)?;
 
-    // Floating G-block popup overlay (positioned over the webpage, zero black bar!)
-    let gblock_popup_proxy = proxy.clone();
-    let gblock_popup = tabs::with_system_theme(WebViewBuilder::new(), incognito)
-        .with_html(include_str!("../ui/dist/gblock.html"))
-        .with_bounds(gblock_popup_rect(
+    // Floating G-Shield popup overlay (positioned over the webpage, zero black bar!)
+    let gshield_popup_proxy = proxy.clone();
+    let gshield_popup = tabs::with_system_theme(WebViewBuilder::new(), incognito)
+        .with_html(include_str!("../ui/dist/gshield.html"))
+        .with_bounds(gshield_popup_rect(
             initial_size.width,
             current_toolbar_height,
         ))
         .with_ipc_handler(move |req| {
-            let _ = gblock_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+            let _ = gshield_popup_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
         })
         .build_as_child(&window)?;
-    let _ = gblock_popup.set_visible(false);
-    let mut gblock_popup_open = false;
+    let _ = gshield_popup.set_visible(false);
+    let mut gshield_popup_open = false;
 
     // Floating Downloads popup overlay (all active downloads + last 3 completed)
     let dl_popup_proxy = proxy.clone();
@@ -468,14 +468,14 @@ fn main() -> wry::Result<()> {
     };
     let settings_url = settings_page_url();
 
-    // Initialize G-block (3-layer ad & tracker blocker)
-    let gblock = GBlockEngine::load();
+    // Initialize G-Shield (3-layer ad & tracker blocker)
+    let gshield = GShieldEngine::load();
 
     // Load session, history & bookmarks (debounced saves for smooth browsing; skipped in Incognito)
     let mut storage = Storage::load();
     let mut session_dirty = false;
     let mut last_session_save = Instant::now();
-    let mut last_adblock_ui = Instant::now() - Duration::from_secs(1);
+    let mut last_gshield_ui = Instant::now() - Duration::from_secs(1);
 
     // Restore tabs lazily in normal mode; start fresh in Incognito.
     let mut manager = TabManager::new();
@@ -506,7 +506,7 @@ fn main() -> wry::Result<()> {
         &window,
         &mut web_context,
         &proxy,
-        &gblock,
+        &gshield,
         &last_download_dir,
         &download_ops,
         incognito,
@@ -515,7 +515,7 @@ fn main() -> wry::Result<()> {
     if incognito {
         let _ = toolbar
             .evaluate_script("window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);");
-        let _ = gblock_popup
+        let _ = gshield_popup
             .evaluate_script("window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);");
         let _ = downloads_popup
             .evaluate_script("window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);");
@@ -525,10 +525,10 @@ fn main() -> wry::Result<()> {
     }
     sync_toolbar(
         &toolbar,
-        &gblock_popup,
+        &gshield_popup,
         &manager,
         &storage,
-        &gblock,
+        &gshield,
         &home_url,
         &settings_url,
     );
@@ -547,8 +547,8 @@ fn main() -> wry::Result<()> {
             manager.resize_active(sz.width, sz.height, tb_height);
             tabs::bring_to_front(toolbar);
             if gb_open {
-                let _ = gblock_popup.set_bounds(gblock_popup_rect(sz.width, tb_height));
-                tabs::bring_to_front(&gblock_popup);
+                let _ = gshield_popup.set_bounds(gshield_popup_rect(sz.width, tb_height));
+                tabs::bring_to_front(&gshield_popup);
             }
             if dl_open {
                 let _ = downloads_popup.set_bounds(downloads_popup_rect(sz.width, tb_height));
@@ -556,10 +556,10 @@ fn main() -> wry::Result<()> {
             }
         };
 
-        let close_popups = |gblock_open: &mut bool, dl_open: &mut bool| {
-            if *gblock_open {
-                *gblock_open = false;
-                let _ = gblock_popup.set_visible(false);
+        let close_popups = |gshield_open: &mut bool, dl_open: &mut bool| {
+            if *gshield_open {
+                *gshield_open = false;
+                let _ = gshield_popup.set_visible(false);
             }
             if *dl_open {
                 *dl_open = false;
@@ -593,7 +593,7 @@ fn main() -> wry::Result<()> {
                     &window,
                     &mut web_context,
                     &proxy,
-                    &gblock,
+                    &gshield,
                     &last_download_dir,
                     &download_ops,
                     incognito,
@@ -612,10 +612,10 @@ fn main() -> wry::Result<()> {
                 }
                 sync_toolbar(
                     &toolbar,
-                    &gblock_popup,
+                    &gshield_popup,
                     &manager,
                     &storage,
-                    &gblock,
+                    &gshield,
                     &home_url,
                     &settings_url,
                 );
@@ -635,7 +635,7 @@ fn main() -> wry::Result<()> {
                     } else {
                         (num.saturating_sub(1)).min(manager.tabs.len() - 1)
                     };
-                    close_popups(&mut gblock_popup_open, &mut downloads_popup_open);
+                    close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
                     activate_and_sync!(target, save: true, focus_url: false);
                 }
                 return;
@@ -697,7 +697,7 @@ fn main() -> wry::Result<()> {
                 if let Some(tab) = manager.active_tab_mut() {
                     tab.is_loading = false;
                 }
-                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
             }
             "home" => {
                 if let Some(tab) = manager.active_tab_mut() {
@@ -713,7 +713,7 @@ fn main() -> wry::Result<()> {
                 if !incognito {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                 }
-                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
             }
             "focus_url" => {
                 let _ = toolbar.focus();
@@ -732,20 +732,20 @@ fn main() -> wry::Result<()> {
                             .evaluate_script(&format!("window.__gbrowseSetBookmarked({flag});"));
                     }
             }
-            "toggle_gblock" => {
+            "toggle_gshield" => {
                 if let Some(tab) = manager.active_tab_mut()
                     && !is_home_url(&tab.url, &home_url) {
-                        let _enabled = gblock.toggle_site(&tab.url);
+                        let _enabled = gshield.toggle_site(&tab.url);
                         tab.blocked_count = 0;
                         if let Some(wv) = &tab.webview {
                             let _ = wv.evaluate_script("location.reload()");
                         }
                     }
-                push_gblock_state_to_tabs(&manager, &gblock);
-                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                push_gshield_state_to_tabs(&manager, &gshield);
+                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
             }
             "open_filters" => {
-                let path = adblock::gblock_dir().join("filters.txt");
+                let path = gshield::gshield_dir().join("filters.txt");
                 #[cfg(target_os = "windows")]
                 {
                     let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
@@ -808,7 +808,7 @@ fn main() -> wry::Result<()> {
                 }
             }
             "open_settings" => {
-                close_popups(&mut gblock_popup_open, &mut downloads_popup_open);
+                close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
                 let idx = if let Some(existing) = manager
                     .tabs
                     .iter()
@@ -822,7 +822,7 @@ fn main() -> wry::Result<()> {
                 };
                 activate_and_sync!(idx, save: false, focus_url: false);
                 session_dirty = true;
-                push_settings_data(&manager, &storage, &gblock, &settings_url);
+                push_settings_data(&manager, &storage, &gshield, &settings_url);
             }
             "open_downloads_folder" => {
                 let dir = last_download_dir
@@ -839,18 +839,18 @@ fn main() -> wry::Result<()> {
                 storage.clear_history();
                 let _ = toolbar
                     .evaluate_script("window.__gbrowseSetSuggestions && window.__gbrowseSetSuggestions([]);");
-                push_settings_data(&manager, &storage, &gblock, &settings_url);
+                push_settings_data(&manager, &storage, &gshield, &settings_url);
             }
-            "toggle_gblock_global" => {
-                gblock.toggle_global();
-                push_gblock_state_to_tabs(&manager, &gblock);
-                push_settings_data(&manager, &storage, &gblock, &settings_url);
+            "toggle_gshield_global" => {
+                gshield.toggle_global();
+                push_gshield_state_to_tabs(&manager, &gshield);
+                push_settings_data(&manager, &storage, &gshield, &settings_url);
                 sync_toolbar(
                     &toolbar,
-                    &gblock_popup,
+                    &gshield_popup,
                     &manager,
                     &storage,
-                    &gblock,
+                    &gshield,
                     &home_url,
                     &settings_url,
                 );
@@ -899,10 +899,10 @@ fn main() -> wry::Result<()> {
                 } else {
                     let _ = toolbar.set_bounds(toolbar_rect(logical.width, current_toolbar_height));
                     manager.resize_active(logical.width, logical.height, current_toolbar_height);
-                    if gblock_popup_open {
-                        let _ = gblock_popup
-                            .set_bounds(gblock_popup_rect(logical.width, current_toolbar_height));
-                        tabs::bring_to_front(&gblock_popup);
+                    if gshield_popup_open {
+                        let _ = gshield_popup
+                            .set_bounds(gshield_popup_rect(logical.width, current_toolbar_height));
+                        tabs::bring_to_front(&gshield_popup);
                     }
                     if downloads_popup_open {
                         let _ = downloads_popup
@@ -963,7 +963,7 @@ fn main() -> wry::Result<()> {
                                 if !incognito {
                                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                                 }
-                                sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                             }
                         }
                     Some("select_tab") => {
@@ -1021,46 +1021,46 @@ fn main() -> wry::Result<()> {
                             }
                         }
                     }
-                    Some("gblock_popup_toggle") => {
+                    Some("gshield_popup_toggle") => {
                         let just_closed = matches!(
                             last_popup_closed,
-                            Some(("gblock", t)) if t.elapsed() < Duration::from_millis(250)
+                            Some(("gshield", t)) if t.elapsed() < Duration::from_millis(250)
                         );
                         if just_closed {
                             last_popup_closed = None;
                         } else {
-                            gblock_popup_open = !gblock_popup_open;
-                            if gblock_popup_open {
+                            gshield_popup_open = !gshield_popup_open;
+                            if gshield_popup_open {
                                 downloads_popup_open = false;
                                 island_popup_open = false;
                                 let _ = downloads_popup.set_visible(false);
                                 let _ = island_popup.set_visible(false);
                                 sync_toolbar(
                                     &toolbar,
-                                    &gblock_popup,
+                                    &gshield_popup,
                                     &manager,
                                     &storage,
-                                    &gblock,
+                                    &gshield,
                                     &home_url,
                                     &settings_url,
                                 );
                                 let sz = window_logical();
-                                let _ = gblock_popup
-                                    .set_bounds(gblock_popup_rect(sz.width, current_toolbar_height));
-                                let _ = gblock_popup.set_visible(true);
-                                tabs::bring_to_front(&gblock_popup);
-                                let _ = gblock_popup.focus();
+                                let _ = gshield_popup
+                                    .set_bounds(gshield_popup_rect(sz.width, current_toolbar_height));
+                                let _ = gshield_popup.set_visible(true);
+                                tabs::bring_to_front(&gshield_popup);
+                                let _ = gshield_popup.focus();
                             } else {
-                                let _ = gblock_popup.set_visible(false);
+                                let _ = gshield_popup.set_visible(false);
                             }
                         }
                     }
-                    Some("gblock_popup_close") => {
-                        if gblock_popup_open {
-                            last_popup_closed = Some(("gblock", Instant::now()));
+                    Some("gshield_popup_close") => {
+                        if gshield_popup_open {
+                            last_popup_closed = Some(("gshield", Instant::now()));
                         }
-                        gblock_popup_open = false;
-                        let _ = gblock_popup.set_visible(false);
+                        gshield_popup_open = false;
+                        let _ = gshield_popup.set_visible(false);
                     }
                     Some("downloads_popup_toggle") => {
                         let just_closed = matches!(
@@ -1072,9 +1072,9 @@ fn main() -> wry::Result<()> {
                         } else {
                             downloads_popup_open = !downloads_popup_open;
                             if downloads_popup_open {
-                                gblock_popup_open = false;
+                                gshield_popup_open = false;
                                 island_popup_open = false;
-                                let _ = gblock_popup.set_visible(false);
+                                let _ = gshield_popup.set_visible(false);
                                 let _ = island_popup.set_visible(false);
                                 sync_downloads(&toolbar, &downloads_popup, &download_manager);
                                 let sz = window_logical();
@@ -1107,9 +1107,9 @@ fn main() -> wry::Result<()> {
                         } else {
                             island_popup_open = !island_popup_open;
                             if island_popup_open {
-                                gblock_popup_open = false;
+                                gshield_popup_open = false;
                                 downloads_popup_open = false;
-                                let _ = gblock_popup.set_visible(false);
+                                let _ = gshield_popup.set_visible(false);
                                 let _ = downloads_popup.set_visible(false);
                                 sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
                                 let sz = window_logical();
@@ -1177,10 +1177,10 @@ fn main() -> wry::Result<()> {
                             sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
                             sync_toolbar(
                                 &toolbar,
-                                &gblock_popup,
+                                &gshield_popup,
                                 &manager,
                                 &storage,
-                                &gblock,
+                                &gshield,
                                 &home_url,
                                 &settings_url,
                             );
@@ -1195,10 +1195,10 @@ fn main() -> wry::Result<()> {
                             session_dirty = true;
                             sync_toolbar(
                                 &toolbar,
-                                &gblock_popup,
+                                &gshield_popup,
                                 &manager,
                                 &storage,
-                                &gblock,
+                                &gshield,
                                 &home_url,
                                 &settings_url,
                             );
@@ -1207,26 +1207,26 @@ fn main() -> wry::Result<()> {
                     Some("remove_history") => {
                         if let Some(url) = value.get("url").and_then(Value::as_str) {
                             storage.remove_history_entry(url);
-                            push_settings_data(&manager, &storage, &gblock, &settings_url);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
                         }
                     }
                     Some("remove_bookmark") => {
                         if let Some(url) = value.get("url").and_then(Value::as_str) {
                             storage.remove_bookmark(url);
-                            push_settings_data(&manager, &storage, &gblock, &settings_url);
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
                             sync_toolbar(
                                 &toolbar,
-                                &gblock_popup,
+                                &gshield_popup,
                                 &manager,
                                 &storage,
-                                &gblock,
+                                &gshield,
                                 &home_url,
                                 &settings_url,
                             );
                         }
                     }
                     Some("request_settings_data") => {
-                        push_settings_data(&manager, &storage, &gblock, &settings_url);
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
                         if let Some(tag) = &staged_update_tag
                             && let Ok(encoded) =
                                 serde_json::to_string(&json!({ "status": "ready", "tag": tag }))
@@ -1252,10 +1252,10 @@ fn main() -> wry::Result<()> {
                     Some("request_toolbar_state") => {
                         sync_toolbar(
                             &toolbar,
-                            &gblock_popup,
+                            &gshield_popup,
                             &manager,
                             &storage,
-                            &gblock,
+                            &gshield,
                             &home_url,
                             &settings_url,
                         );
@@ -1274,7 +1274,7 @@ fn main() -> wry::Result<()> {
                                 &toolbar,
                                 &manager,
                                 current_toolbar_height,
-                                gblock_popup_open,
+                                gshield_popup_open,
                                 downloads_popup_open,
                             );
                         }
@@ -1309,8 +1309,8 @@ fn main() -> wry::Result<()> {
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     let is_active = idx == manager.active_index;
                     let title = if let Some(tab) = manager.tabs.get_mut(idx) {
-                        let same_host = adblock::extract_host(&tab.url)
-                            == adblock::extract_host(&url);
+                        let same_host = gshield::extract_host(&tab.url)
+                            == gshield::extract_host(&url);
                         tab.url = url.clone();
                         if !same_host {
                             tab.blocked_count = 0;
@@ -1337,7 +1337,7 @@ fn main() -> wry::Result<()> {
                         }
                     }
                     if is_active {
-                        sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                        sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                     }
                 }
             }
@@ -1380,7 +1380,7 @@ fn main() -> wry::Result<()> {
                         } else {
                             window.set_title(&format!("{title} — G-browse"));
                         }
-                        sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                        sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                     }
                 }
             }
@@ -1405,9 +1405,9 @@ fn main() -> wry::Result<()> {
                             tab.can_go_forward = fwd;
                         }
                     }
-                    sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                     if !is_loading && is_settings_url(&url, &settings_url) {
-                        push_settings_data(&manager, &storage, &gblock, &settings_url);
+                        push_settings_data(&manager, &storage, &gshield, &settings_url);
                     }
                     if !is_loading
                         && idx == manager.active_index
@@ -1476,7 +1476,7 @@ fn main() -> wry::Result<()> {
                         }
                     }
                     sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack);
-                    sync_toolbar(&toolbar, &gblock_popup, &manager, &storage, &gblock, &home_url, &settings_url);
+                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
             }
 
@@ -1597,7 +1597,7 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::FullscreenChanged(enter)) => {
                 is_fullscreen = enter;
                 if enter {
-                    close_popups(&mut gblock_popup_open, &mut downloads_popup_open);
+                    close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
                     let _ = toolbar.set_visible(false);
                     window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     let phys = window.inner_size();
@@ -1635,7 +1635,7 @@ fn main() -> wry::Result<()> {
 
             Event::UserEvent(UserEvent::ClosePopups) => {
                 island_popup_open = false;
-                close_popups(&mut gblock_popup_open, &mut downloads_popup_open);
+                close_popups(&mut gshield_popup_open, &mut downloads_popup_open);
             }
 
             Event::UserEvent(UserEvent::AudioBands(bands)) => {
@@ -1650,30 +1650,30 @@ fn main() -> wry::Result<()> {
                 }
             }
 
-            Event::UserEvent(UserEvent::AdBlocked { tab_id }) => {
+            Event::UserEvent(UserEvent::GShieldBlocked { tab_id }) => {
                 if let Some(idx) = manager.find_index_by_id(tab_id) {
                     let (count, enabled, host) = if let Some(tab) = manager.tabs.get_mut(idx) {
                         tab.blocked_count = tab.blocked_count.saturating_add(1);
-                        let h = adblock::extract_host(&tab.url)
+                        let h = gshield::extract_host(&tab.url)
                             .unwrap_or_else(|| "this site".to_string());
-                        (tab.blocked_count, gblock.is_site_enabled(&tab.url), h)
+                        (tab.blocked_count, gshield.is_site_enabled(&tab.url), h)
                     } else {
                         (0, true, String::new())
                     };
                     if idx == manager.active_index
-                        && (count == 1 || last_adblock_ui.elapsed() >= Duration::from_millis(120))
+                        && (count == 1 || last_gshield_ui.elapsed() >= Duration::from_millis(120))
                     {
-                        last_adblock_ui = Instant::now();
+                        last_gshield_ui = Instant::now();
                         let flag = if enabled { "true" } else { "false" };
                         let host_json =
                             serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".to_string());
-                        let rules_count = gblock.rules_count();
+                        let rules_count = gshield.rules_count();
                         let script = format!(
-                            "window.__gblockUpdate({flag}, {count}, {host_json}, {rules_count});"
+                            "window.__gshieldUpdate({flag}, {count}, {host_json}, {rules_count});"
                         );
                         let _ = toolbar.evaluate_script(&script);
-                        if gblock_popup_open {
-                            let _ = gblock_popup.evaluate_script(&script);
+                        if gshield_popup_open {
+                            let _ = gshield_popup.evaluate_script(&script);
                         }
                     }
                 }
@@ -1687,9 +1687,9 @@ fn main() -> wry::Result<()> {
                 download_manager.add_active(id, path, total_bytes);
                 sync_downloads(&toolbar, &downloads_popup, &download_manager);
                 // Auto-open the Downloads popup when a new download starts.
-                gblock_popup_open = false;
+                gshield_popup_open = false;
                 island_popup_open = false;
-                let _ = gblock_popup.set_visible(false);
+                let _ = gshield_popup.set_visible(false);
                 let _ = island_popup.set_visible(false);
                 downloads_popup_open = true;
                 let sz = window_logical();

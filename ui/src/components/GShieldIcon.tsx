@@ -1,4 +1,4 @@
-export function GBlockIcon(props: { class?: string }) {
+export function GShieldIcon(props: { class?: string }) {
   return (
     <svg
       class={props.class}

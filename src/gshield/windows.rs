@@ -1,4 +1,4 @@
-//! Windows WebView2 hook for G-block:
+//! Windows WebView2 hook for G-Shield:
 //! - Network request interception (`AddWebResourceRequestedFilter` + `WebResourceRequested`)
 //! - Pre-document cosmetic CSS & YouTube scriptlet injection (`AddScriptToExecuteOnDocumentCreated`)
 
@@ -12,17 +12,17 @@ use webview2_com::{
 use windows_core::{PCWSTR, w};
 use wry::{WebView, WebViewExtWindows};
 
-use super::{COSMETIC_AND_SCRIPTLET_JS, GBlockEngine};
+use super::{COSMETIC_AND_SCRIPTLET_JS, GShieldEngine};
 use crate::UserEvent;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn attach_gblock(
+pub fn attach_gshield(
     wv: &WebView,
     tab_id: u64,
-    engine: GBlockEngine,
+    engine: GShieldEngine,
     current_page_url: Arc<Mutex<String>>,
     proxy: EventLoopProxy<UserEvent>,
 ) {
@@ -32,14 +32,14 @@ pub fn attach_gblock(
     // Bake the per-site enabled state at webview creation; live toggles are
     // pushed later via `push_tab_state` so site/global switches apply
     // without recreating the webview. The cosmetic/scriptlet JS gates every
-    // layer on `window.__gblockEnabled`.
+    // layer on `window.__gshieldEnabled`.
     let initial_page_url = current_page_url
         .lock()
         .map(|u| u.clone())
         .unwrap_or_default();
     let initial_enabled = engine.is_site_enabled(&initial_page_url);
     let combined_js = format!(
-        "window.__gblockEnabled = {};\n{}",
+        "window.__gshieldEnabled = {};\n{}",
         if initial_enabled { "true" } else { "false" },
         COSMETIC_AND_SCRIPTLET_JS
     );
@@ -82,11 +82,11 @@ pub fn attach_gblock(
 
         if engine.should_block(&req_url, &page_url)
             && let Ok(resp) = unsafe {
-                env.CreateWebResourceResponse(None, 403, w!("Blocked by G-block"), w!(""))
+                env.CreateWebResourceResponse(None, 403, w!("Blocked by G-Shield"), w!(""))
             }
         {
             let _ = unsafe { args.SetResponse(&resp) };
-            let _ = proxy.send_event(UserEvent::AdBlocked { tab_id });
+            let _ = proxy.send_event(UserEvent::GShieldBlocked { tab_id });
         }
         Ok(())
     }));
@@ -97,7 +97,7 @@ pub fn attach_gblock(
     }
 }
 
-/// Pushes the live G-block enabled state into a tab webview: updates the
+/// Pushes the live G-Shield enabled state into a tab webview: updates the
 /// CURRENT document immediately and registers a tiny override init script so
 /// every FUTURE navigation in this webview also starts with the live state
 /// (AddScriptToExecuteOnDocumentCreated scripts run in registration order,
@@ -105,9 +105,9 @@ pub fn attach_gblock(
 pub fn push_tab_state(wv: &WebView, enabled: bool) {
     let flag = if enabled { "true" } else { "false" };
     let _ = wv.evaluate_script(&format!(
-        "window.__gblockSetEnabled && window.__gblockSetEnabled({flag});"
+        "window.__gshieldSetEnabled && window.__gshieldSetEnabled({flag});"
     ));
-    let js = format!("window.__gblockEnabled = {flag};");
+    let js = format!("window.__gshieldEnabled = {flag};");
     let wide = to_wide_null(&js);
     let noop = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
     unsafe {

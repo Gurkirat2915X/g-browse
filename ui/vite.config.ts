@@ -7,8 +7,8 @@ export default defineConfig(({ mode }) => {
   const input =
     mode === "home"
       ? "home.html"
-      : mode === "gblock"
-        ? "gblock.html"
+      : mode === "gshield"
+        ? "gshield.html"
         : mode === "downloads"
           ? "downloads.html"
           : mode === "settings"

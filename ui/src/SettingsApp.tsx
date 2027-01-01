@@ -226,10 +226,10 @@ export function SettingsApp() {
   const [section, setSection] = createSignal<Section>("settings");
   const [data, setData] = createSignal<SettingsData>({
     version: FALLBACK_VERSION,
-    gblock_enabled: true,
+    gshield_enabled: true,
     history: [],
     bookmarks: [],
-    gblock_rules: 0,
+    gshield_rules: 0,
     downloads_dir: "",
   });
   const [update, setUpdate] = createSignal<UpdateState>({ status: "idle" });
@@ -383,10 +383,10 @@ export function SettingsApp() {
 
             <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
               <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span class="text-[13px] font-semibold text-text-strong">G-block Shield</span>
+                <span class="text-[13px] font-semibold text-text-strong">G-Shield Shield</span>
                 <span class="text-[11px] text-text-muted">
-                  {data().gblock_enabled !== false
-                    ? `Enabled · ${data().gblock_rules} active rules`
+                  {data().gshield_enabled !== false
+                    ? `Enabled · ${data().gshield_rules} active rules`
                     : "Disabled globally"}
                 </span>
               </div>
@@ -394,16 +394,16 @@ export function SettingsApp() {
                 type="button"
                 class="relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none transition-colors after:absolute after:top-[3px] after:h-[18px] after:w-[18px] after:rounded-full after:bg-white after:shadow after:transition-[left] after:content-['']"
                 classList={{
-                  "bg-shield-on after:left-[23px]": data().gblock_enabled !== false,
-                  "bg-border-input after:left-[3px]": data().gblock_enabled === false,
+                  "bg-shield-on after:left-[23px]": data().gshield_enabled !== false,
+                  "bg-border-input after:left-[3px]": data().gshield_enabled === false,
                 }}
-                title="Toggle G-block Shield globally"
+                title="Toggle G-Shield Shield globally"
                 onClick={() => {
                   setData((prev) => ({
                     ...prev,
-                    gblock_enabled: prev.gblock_enabled === false,
+                    gshield_enabled: prev.gshield_enabled === false,
                   }));
-                  postIpc({ type: "toggle_gblock_global" });
+                  postIpc({ type: "toggle_gshield_global" });
                 }}
               />
             </div>

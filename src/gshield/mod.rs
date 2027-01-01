@@ -1,4 +1,4 @@
-//! G-block: G-browse's built-in 3-layer ad & tracker blocker.
+//! G-Shield: G-browse's built-in 3-layer ad & tracker blocker.
 //!
 //! - Layer 1: Network request blocking (domain + URL pattern + EasyList-lite
 //!   rules: `||` anchors, `@@` exceptions, `$domain=` restrictions)
@@ -24,8 +24,8 @@ use crate::storage::app_data_dir;
 
 pub use rules::COSMETIC_AND_SCRIPTLET_JS;
 
-pub fn gblock_dir() -> PathBuf {
-    app_data_dir().join("g-block")
+pub fn gshield_dir() -> PathBuf {
+    app_data_dir().join("g-shield")
 }
 
 /// Extracts a lowercase host from a URL string without external crates.
@@ -91,7 +91,7 @@ struct RestrictedPattern {
 }
 
 #[derive(Default)]
-struct GBlockState {
+struct GShieldState {
     global_enabled: bool,
     blocked_domains: HashSet<String>,
     blocked_patterns: Vec<String>,
@@ -175,7 +175,7 @@ fn parse_domain_option(options: &str) -> Option<DomainRestriction> {
 ///
 /// Other/unknown options (`$third-party`, `$script`, `image=`, …) keep the
 /// historic behavior: the base rule applies and the option is ignored.
-fn parse_filter_rules(raw: &str, state: &mut GBlockState) {
+fn parse_filter_rules(raw: &str, state: &mut GShieldState) {
     let mut warned_domain_cap = false;
     let mut warned_pattern_cap = false;
 
@@ -268,24 +268,24 @@ fn warn_rule_cap_once(warned: &mut bool, kind: &str, cap: usize) {
         return;
     }
     *warned = true;
-    eprintln!("g-block: {cap} {kind}-rule cap reached; further {kind} rules are ignored");
+    eprintln!("g-shield: {cap} {kind}-rule cap reached; further {kind} rules are ignored");
 }
 
-/// Thread-safe G-block engine shared across all tabs.
+/// Thread-safe G-Shield engine shared across all tabs.
 #[derive(Clone)]
-pub struct GBlockEngine {
-    state: Arc<RwLock<GBlockState>>,
+pub struct GShieldEngine {
+    state: Arc<RwLock<GShieldState>>,
     config_path: PathBuf,
 }
 
-impl GBlockEngine {
+impl GShieldEngine {
     pub fn load() -> Self {
-        let dir = gblock_dir();
+        let dir = gshield_dir();
         let _ = fs::create_dir_all(&dir);
         let config_path = dir.join("config.json");
         let filters_path = dir.join("filters.txt");
 
-        let mut state = GBlockState {
+        let mut state = GShieldState {
             global_enabled: true,
             ..Default::default()
         };
@@ -297,11 +297,11 @@ impl GBlockEngine {
             state.blocked_patterns.push((*p).to_lowercase());
         }
 
-        // Load optional user / EasyList-lite rules from `%LOCALAPPDATA%\g-browse\g-block\filters.txt`.
+        // Load optional user / EasyList-lite rules from `%LOCALAPPDATA%\g-browse\g-shield\filters.txt`.
         if let Ok(raw) = fs::read_to_string(&filters_path) {
             parse_filter_rules(&raw, &mut state);
         } else {
-            let starter = "! G-block custom filter rules - one per line, EasyList-lite semantics:\n\
+            let starter = "! G-Shield custom filter rules - one per line, EasyList-lite semantics:\n\
                            !\n\
                            !   ||domain^                     block every request to `domain` and its subdomains\n\
                            !   ||domain^$domain=a.com|~b.com block `domain` only on pages whose host is `a.com`\n\
@@ -424,7 +424,7 @@ impl GBlockEngine {
     /// Test-only constructor: builds an engine from explicit state without
     /// touching `%LOCALAPPDATA%\g-browse` or the filesystem.
     #[cfg(test)]
-    fn from_parts(state: GBlockState) -> Self {
+    fn from_parts(state: GShieldState) -> Self {
         Self {
             state: Arc::new(RwLock::new(state)),
             config_path: PathBuf::new(),
@@ -455,7 +455,7 @@ impl GBlockEngine {
             extract_host(page_url)
         };
 
-        // Site allowlist: G-block is off for this site entirely.
+        // Site allowlist: G-Shield is off for this site entirely.
         if let Some(host) = page_host.as_deref()
             && !guard.allowlist.is_empty()
             && host_matches_set(host, &guard.allowlist)
@@ -562,13 +562,13 @@ mod tests {
 
     /// Builds an engine purely from filter-rule text — no files, no network,
     /// none of the built-in defaults.
-    fn engine_from_rules(rules: &str) -> GBlockEngine {
-        let mut state = GBlockState {
+    fn engine_from_rules(rules: &str) -> GShieldEngine {
+        let mut state = GShieldState {
             global_enabled: true,
             ..Default::default()
         };
         parse_filter_rules(rules, &mut state);
-        GBlockEngine::from_parts(state)
+        GShieldEngine::from_parts(state)
     }
 
     #[test]
@@ -709,13 +709,13 @@ mod tests {
 
     #[test]
     fn site_allowlist_behavior_unchanged() {
-        let mut state = GBlockState {
+        let mut state = GShieldState {
             global_enabled: true,
             ..Default::default()
         };
         state.blocked_domains.insert("doubleclick.net".to_string());
         state.allowlist.insert("trusted.com".to_string());
-        let e = GBlockEngine::from_parts(state);
+        let e = GShieldEngine::from_parts(state);
         assert!(!e.should_block("https://doubleclick.net/x", "https://trusted.com/"));
         assert!(!e.should_block("https://doubleclick.net/x", "https://sub.trusted.com/"));
         assert!(e.should_block("https://doubleclick.net/x", "https://news.com/"));
@@ -727,7 +727,7 @@ mod tests {
         for i in 0..(MAX_BLOCKED_DOMAINS + 10) {
             rules.push_str(&format!("||cap{i}.example.com^\n"));
         }
-        let mut state = GBlockState::default();
+        let mut state = GShieldState::default();
         parse_filter_rules(&rules, &mut state);
         assert_eq!(state.blocked_domains.len(), MAX_BLOCKED_DOMAINS);
         assert!(state.restricted_domains.is_empty());
@@ -736,7 +736,7 @@ mod tests {
         for i in 0..(MAX_BLOCKED_PATTERNS + 10) {
             rules.push_str(&format!("/cappattern{i}/\n"));
         }
-        let mut state = GBlockState::default();
+        let mut state = GShieldState::default();
         parse_filter_rules(&rules, &mut state);
         assert_eq!(state.blocked_patterns.len(), MAX_BLOCKED_PATTERNS);
         assert!(state.restricted_patterns.is_empty());

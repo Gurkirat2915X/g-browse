@@ -120,7 +120,7 @@ export function HomeApp() {
 
         <div class="text-xs text-[var(--powered)] select-none">
           {incognito()
-            ? "Protected by G-block · Powered by Google Search"
+            ? "Protected by G-Shield · Powered by Google Search"
             : "Powered by Google Search"}
         </div>
       </main>

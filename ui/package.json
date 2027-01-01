@@ -6,11 +6,11 @@
   "scripts": {
     "build:toolbar": "vite build --mode toolbar",
     "build:home": "vite build --mode home",
-    "build:gblock": "vite build --mode gblock",
+    "build:gshield": "vite build --mode gshield",
     "build:downloads": "vite build --mode downloads",
     "build:settings": "vite build --mode settings",
     "build:island": "vite build --mode island",
-    "build": "bun run build:toolbar && bun run build:home && bun run build:gblock && bun run build:downloads && bun run build:settings && bun run build:island",
+    "build": "bun run build:toolbar && bun run build:home && bun run build:gshield && bun run build:downloads && bun run build:settings && bun run build:island",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

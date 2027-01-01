@@ -1,6 +1,6 @@
-import { GBlockIcon } from "./GBlockIcon";
+import { GShieldIcon } from "./GShieldIcon";
 
-interface GBlockMenuProps {
+interface GShieldMenuProps {
   enabled: boolean;
   count: number;
   host: string;
@@ -11,7 +11,7 @@ interface GBlockMenuProps {
   onClose: () => void;
 }
 
-export function GBlockMenu(props: GBlockMenuProps) {
+export function GShieldMenu(props: GShieldMenuProps) {
   const pillClasses = () => ({
     "bg-shield-on-bg text-shield-on": props.enabled,
     "bg-bg-hover text-text-dim": !props.enabled,
@@ -23,12 +23,12 @@ export function GBlockMenu(props: GBlockMenuProps) {
       <div class="flex h-full w-full flex-col overflow-hidden rounded-[10px] border border-border bg-bg-panel">
         <div class="flex items-center justify-between gap-2.5 border-b border-border-soft px-3.5 py-3">
           <div class="flex min-w-0 items-center gap-2.5">
-            <GBlockIcon
+            <GShieldIcon
               class={`h-7 w-7 shrink-0 ${props.enabled ? "text-shield-on" : "text-text-dim"}`}
             />
             <div class="flex min-w-0 flex-col">
               <span class="text-[13px] font-bold leading-tight text-text-strong">
-                {props.enabled ? "G-block is UP" : "G-block is DOWN"}
+                {props.enabled ? "G-Shield is UP" : "G-Shield is DOWN"}
               </span>
               <span class="truncate text-[11px] text-text-muted">
                 {props.host || "this site"}
@@ -40,13 +40,13 @@ export function GBlockMenu(props: GBlockMenuProps) {
             type="button"
             role="switch"
             aria-checked={props.enabled ? "true" : "false"}
-            aria-label="G-block for this site"
+            aria-label="G-Shield for this site"
             class="relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none transition-colors after:absolute after:top-[3px] after:h-[18px] after:w-[18px] after:rounded-full after:bg-white after:shadow after:transition-[left] after:content-['']"
             classList={{
               "bg-shield-on after:left-[23px]": props.enabled,
               "bg-border-input after:left-[3px]": !props.enabled,
             }}
-            title="Toggle G-block for this site"
+            title="Toggle G-Shield for this site"
             onClick={props.onToggleSite}
           />
         </div>

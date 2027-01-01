@@ -6,7 +6,7 @@ export interface PopupShellOptions {
   closeMessage: OutboundMessage;
   /**
    * Expose window.__gbrowseSetIncognito, which flips the incognito dataset
-   * flag on documentElement. The downloads and G-block popups do this; the
+   * flag on documentElement. The downloads and G-Shield popups do this; the
    * island popup does not.
    */
   registerIncognito?: boolean;

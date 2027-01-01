@@ -28,8 +28,8 @@ export interface ToolbarBridge {
   incognito: Accessor<boolean>;
   canGoBack: Accessor<boolean>;
   canGoForward: Accessor<boolean>;
-  gblockEnabled: Accessor<boolean>;
-  gblockCount: Accessor<number>;
+  gshieldEnabled: Accessor<boolean>;
+  gshieldCount: Accessor<number>;
   nowPlaying: Accessor<NowPlayingData>;
   bands: Accessor<number[]>;
   findOpen: Accessor<boolean>;
@@ -61,7 +61,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
-      postIpc({ type: "gblock_popup_close" });
+      postIpc({ type: "gshield_popup_close" });
     }
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
@@ -125,7 +125,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   const handlePointerDown = (e: PointerEvent) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest('[data-popup-toggle="true"]')) return;
-    postIpc({ type: "gblock_popup_close" });
+    postIpc({ type: "gshield_popup_close" });
     postIpc({ type: "downloads_popup_close" });
     postIpc({ type: "island_popup_close" });
   };
@@ -220,8 +220,8 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
         isBookmarked={bridge.isBookmarked()}
         canGoBack={bridge.canGoBack()}
         canGoForward={bridge.canGoForward()}
-        gblockEnabled={bridge.gblockEnabled()}
-        gblockCount={bridge.gblockCount()}
+        gshieldEnabled={bridge.gshieldEnabled()}
+        gshieldCount={bridge.gshieldCount()}
         nowPlaying={bridge.nowPlaying()}
         bands={bridge.bands()}
         activeDownloads={bridge.activeDownloads()}
@@ -237,11 +237,11 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
         onReloadOrStop={() => postIpc({ type: bridge.isLoading() ? "stop" : "reload" })}
         onHome={() => postIpc({ type: "home" })}
         onToggleBookmark={() => postIpc({ type: "toggle_bookmark" })}
-        onToggleGBlockPanel={(e) => {
+        onToggleGShieldPanel={(e) => {
           e.stopPropagation();
           bridge.closeSuggestions();
           bridge.setFindOpen(false);
-          postIpc({ type: "gblock_popup_toggle" });
+          postIpc({ type: "gshield_popup_toggle" });
         }}
         onToggleIslandPanel={(e) => {
           e.stopPropagation();

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tao::window::Window;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
-use crate::adblock::{GBlockEngine, extract_host};
+use crate::gshield::{GShieldEngine, extract_host};
 use crate::storage::SavedTab;
 use crate::{UserEvent, content_rect};
 
@@ -586,8 +586,8 @@ fn attach_audio_listener(
 
 /// Shortcut commands a content page is allowed to trigger. Deliberately
 /// excludes every privileged `handle_action` arm (clear_history,
-/// toggle_gblock, open_filters, open_settings, open_downloads_folder,
-/// check_updates, restart_to_update, toggle_gblock_global) so web content
+/// toggle_gshield, open_filters, open_settings, open_downloads_folder,
+/// check_updates, restart_to_update, toggle_gshield_global) so web content
 /// can only drive navigation, tabs, zoom, and fullscreen.
 fn is_page_shortcut(cmd: &str) -> bool {
     const ALLOWED: &[&str] = &[
@@ -724,7 +724,7 @@ impl TabManager {
         window: &Window,
         web_context: &mut WebContext,
         proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
-        gblock: &GBlockEngine,
+        gshield: &GShieldEngine,
         last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
         download_ops: &crate::downloads::DownloadOps,
         incognito: bool,
@@ -788,7 +788,7 @@ impl TabManager {
                             // Only the exact commands the injected shortcut
                             // script generates may pass. Arbitrary web content
                             // must never reach privileged handle_action arms
-                            // (history, g-block toggles, updater, spawns...).
+                            // (history, g-shield toggles, updater, spawns...).
                             if let Some(cmd) = val.get("cmd").and_then(Value::as_str)
                                 && is_page_shortcut(cmd)
                             {
@@ -807,7 +807,7 @@ impl TabManager {
                         | Some("remove_bookmark")
                         | Some("check_updates")
                         | Some("restart_to_update")
-                        | Some("toggle_gblock_global")
+                        | Some("toggle_gshield_global")
                             if is_embedded_settings =>
                         {
                             let _ =
@@ -866,10 +866,10 @@ impl TabManager {
         #[cfg(target_os = "windows")]
         {
             use tao::platform::windows::WindowExtWindows;
-            crate::adblock::windows::attach_gblock(
+            crate::gshield::windows::attach_gshield(
                 &webview,
                 tab_id,
-                gblock.clone(),
+                gshield.clone(),
                 tab.shared_url.clone(),
                 proxy.clone(),
             );
@@ -882,7 +882,7 @@ impl TabManager {
             );
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = (gblock, last_download_dir, download_ops);
+        let _ = (gshield, last_download_dir, download_ops);
 
         if tab.is_muted {
             set_webview_muted(&webview, true);
@@ -901,7 +901,7 @@ impl TabManager {
         window: &Window,
         web_context: &mut WebContext,
         proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
-        gblock: &GBlockEngine,
+        gshield: &GShieldEngine,
         last_download_dir: &Arc<Mutex<std::path::PathBuf>>,
         download_ops: &crate::downloads::DownloadOps,
         incognito: bool,
@@ -917,7 +917,7 @@ impl TabManager {
             window,
             web_context,
             proxy,
-            gblock,
+            gshield,
             last_download_dir,
             download_ops,
             incognito,

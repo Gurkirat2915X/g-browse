@@ -1,4 +1,4 @@
-//! Built-in G-block rules: ad/tracker domains, URL patterns, cosmetic CSS, and YouTube scriptlet.
+//! Built-in G-Shield rules: ad/tracker domains, URL patterns, cosmetic CSS, and YouTube scriptlet.
 
 /// Common ad networks, trackers, telemetry, and pop-up domains.
 pub const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
@@ -104,20 +104,20 @@ pub const DEFAULT_BLOCKED_PATTERNS: &[&str] = &[
 /// Cosmetic CSS + YouTube scriptlet shield injected before page scripts execute.
 /// Uses domain gating so site-specific logic only activates on YouTube.
 ///
-/// The Windows layer bakes `window.__gblockEnabled = true|false;` immediately
+/// The Windows layer bakes `window.__gshieldEnabled = true|false;` immediately
 /// before this script on every navigation and pushes live toggles through
-/// `window.__gblockSetEnabled` (current document) plus later-registered
-/// `window.__gblockEnabled = ...` override init scripts (future navigations).
-/// Every layer below reads that gate at ACTION time, so toggling G-block for
+/// `window.__gshieldSetEnabled` (current document) plus later-registered
+/// `window.__gshieldEnabled = ...` override init scripts (future navigations).
+/// Every layer below reads that gate at ACTION time, so toggling G-Shield for
 /// a site applies without recreating the tab.
 pub const COSMETIC_AND_SCRIPTLET_JS: &str = r#"
 (() => {
-  if (window.__gblockInjected) return;
-  window.__gblockInjected = true;
+  if (window.__gshieldInjected) return;
+  window.__gshieldInjected = true;
 
   // Runtime gate. Default to enabled if the baked flag is somehow missing.
-  if (window.__gblockEnabled === undefined) window.__gblockEnabled = true;
-  const enabled = () => !!window.__gblockEnabled;
+  if (window.__gshieldEnabled === undefined) window.__gshieldEnabled = true;
+  const enabled = () => !!window.__gshieldEnabled;
 
   const host = (location.hostname || "").toLowerCase();
 
@@ -154,15 +154,15 @@ pub const COSMETIC_AND_SCRIPTLET_JS: &str = r#"
 
   const injectStyle = () => {
     const root = document.head || document.documentElement;
-    if (!root || document.getElementById("__gblock-style")) return;
+    if (!root || document.getElementById("__gshield-style")) return;
     const style = document.createElement("style");
-    style.id = "__gblock-style";
+    style.id = "__gshield-style";
     style.textContent = COSMETIC_CSS;
     root.appendChild(style);
   };
 
   const removeStyle = () => {
-    const existing = document.getElementById("__gblock-style");
+    const existing = document.getElementById("__gshield-style");
     if (existing) existing.remove();
   };
 
@@ -170,8 +170,8 @@ pub const COSMETIC_AND_SCRIPTLET_JS: &str = r#"
   // the per-site / global switch flips. Applies the change immediately:
   // cosmetics are removed while disabled and re-injected (with the same
   // missing-document guard as above) while enabled.
-  window.__gblockSetEnabled = (v) => {
-    window.__gblockEnabled = !!v;
+  window.__gshieldSetEnabled = (v) => {
+    window.__gshieldEnabled = !!v;
     if (enabled()) {
       injectStyle();
     } else {
@@ -182,7 +182,7 @@ pub const COSMETIC_AND_SCRIPTLET_JS: &str = r#"
   // Initial cosmetic pass, gated at action time: a site toggled off before
   // this navigation never gets the style. The DOMContentLoaded fallback
   // preserves the original no-<html>-yet path and also re-syncs the style in
-  // case a later-registered `window.__gblockEnabled = ...` override (a live
+  // case a later-registered `window.__gshieldEnabled = ...` override (a live
   // toggle pushed after this webview was created) flips the gate after this
   // script has already run.
   if (enabled() && document.documentElement) {
@@ -204,7 +204,7 @@ pub const COSMETIC_AND_SCRIPTLET_JS: &str = r#"
 
   // --- Layer 3: YouTube ad scriptlets ---
   if (host === "youtube.com" || host.endsWith(".youtube.com")) {
-    // No-op while G-block is toggled off; the wrappers below stay installed
+    // No-op while G-Shield is toggled off; the wrappers below stay installed
     // so they never lose the race against page scripts.
     const stripAds = (obj) => {
       if (!enabled()) return obj;
@@ -221,7 +221,7 @@ pub const COSMETIC_AND_SCRIPTLET_JS: &str = r#"
 
     // Wrap JSON.parse so player responses never contain ad placements.
     // Installed unconditionally — it must wrap before page scripts run;
-    // stripAds above no-ops while G-block is toggled off.
+    // stripAds above no-ops while G-Shield is toggled off.
     const origParse = JSON.parse;
     JSON.parse = function (...args) {
       const result = origParse.apply(this, args);
@@ -245,7 +245,7 @@ pub const COSMETIC_AND_SCRIPTLET_JS: &str = r#"
     }
 
     // Fallback: if an in-stream ad segment still appears, mute/fast-forward & click Skip.
-    // The interval keeps running; its body just no-ops while G-block is off.
+    // The interval keeps running; its body just no-ops while G-Shield is off.
     const skipIfAdShowing = () => {
       if (!enabled()) return;
       const player = document.querySelector(".html5-video-player");

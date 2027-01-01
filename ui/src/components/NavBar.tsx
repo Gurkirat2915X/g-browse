@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-solid";
 import { DynamicIslandPill } from "./DynamicIslandPill";
-import { GBlockIcon } from "./GBlockIcon";
+import { GShieldIcon } from "./GShieldIcon";
 import { SUGGESTIONS_LISTBOX_ID, suggestionOptionId } from "./Suggestions";
 import type { NowPlayingData } from "../ipc";
 
@@ -24,8 +24,8 @@ interface NavBarProps {
   isBookmarked: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
-  gblockEnabled: boolean;
-  gblockCount: number;
+  gshieldEnabled: boolean;
+  gshieldCount: number;
   nowPlaying: NowPlayingData;
   bands: number[];
   activeDownloads: number;
@@ -42,7 +42,7 @@ interface NavBarProps {
   onReloadOrStop: () => void;
   onHome: () => void;
   onToggleBookmark: () => void;
-  onToggleGBlockPanel: (e: MouseEvent) => void;
+  onToggleGShieldPanel: (e: MouseEvent) => void;
   onToggleIslandPanel: (e: MouseEvent) => void;
   onToggleDownloadsPanel: (e: MouseEvent) => void;
   onToggleFind: () => void;
@@ -175,18 +175,18 @@ export function NavBar(props: NavBarProps) {
         data-popup-toggle="true"
         class="inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-border-input bg-bg-input px-2 text-[11px] font-semibold transition-colors hover:bg-bg-hover [&_svg]:block [&_svg]:h-[15px] [&_svg]:w-[15px]"
         classList={{
-          "text-shield-on": props.gblockEnabled,
-          "text-text-dim opacity-70": !props.gblockEnabled,
+          "text-shield-on": props.gshieldEnabled,
+          "text-text-dim opacity-70": !props.gshieldEnabled,
         }}
         title={
-          props.gblockEnabled
-            ? `G-block active (${props.gblockCount} blocked) — click for controls`
-            : "G-block paused on this site — click for controls"
+          props.gshieldEnabled
+            ? `G-Shield active (${props.gshieldCount} blocked) — click for controls`
+            : "G-Shield paused on this site — click for controls"
         }
-        onClick={props.onToggleGBlockPanel}
+        onClick={props.onToggleGShieldPanel}
       >
-        <GBlockIcon />
-        <span>{props.gblockEnabled ? String(props.gblockCount) : "OFF"}</span>
+        <GShieldIcon />
+        <span>{props.gshieldEnabled ? String(props.gshieldCount) : "OFF"}</span>
       </button>
 
       <button
