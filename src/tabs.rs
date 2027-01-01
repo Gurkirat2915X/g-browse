@@ -215,6 +215,20 @@ const SHORTCUT_SCRIPT_TEMPLATE: &str = r#"
   window.addEventListener("popstate", reportUrlChange);
   window.addEventListener("hashchange", reportUrlChange);
 
+  // Modern SPAs (e.g. YouTube) navigate through the Navigation API instead of
+  // calling history.pushState/replaceState directly, so those hooks alone
+  // never see the new URL. currententrychange/navigatesuccess fire once the
+  // URL has actually changed; a deferred check also covers navigate timing.
+  const scheduleUrlReport = () => {
+    reportUrlChange();
+    setTimeout(reportUrlChange, 0);
+  };
+  if (window.navigation && typeof window.navigation.addEventListener === "function") {
+    window.navigation.addEventListener("currententrychange", scheduleUrlReport);
+    window.navigation.addEventListener("navigatesuccess", scheduleUrlReport);
+    window.navigation.addEventListener("navigate", scheduleUrlReport);
+  }
+
   // Subtle hover link preview pill (bottom-left corner).
   let previewEl = null;
   const ensurePreview = () => {
