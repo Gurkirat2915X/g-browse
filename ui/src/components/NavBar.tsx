@@ -6,9 +6,11 @@ import {
   Globe,
   Home,
   Lock,
+  Minus,
   RotateCw,
   Search,
   Settings,
+  Square,
   Star,
   VenetianMask,
   X,
@@ -19,6 +21,11 @@ import { SUGGESTIONS_LISTBOX_ID, suggestionOptionId } from "./Suggestions";
 import type { NowPlayingData } from "../ipc";
 
 interface NavBarProps {
+  verticalTabs?: boolean;
+  onMinimize: () => void;
+  onMaximize: () => void;
+  onCloseWindow: () => void;
+  onDragStart: () => void;
   url: string;
   isLoading: boolean;
   isBookmarked: boolean;
@@ -101,7 +108,15 @@ export function NavBar(props: NavBarProps) {
   );
 
   return (
-    <div class="relative flex h-[44px] items-center gap-1.5 border-b border-border bg-bg-nav px-2.5">
+    <div
+      class="relative flex h-[44px] items-center gap-1.5 border-b border-border bg-bg-nav px-2.5"
+      onMouseDown={(e) => {
+        if (e.button === 0 && e.target === e.currentTarget) props.onDragStart();
+      }}
+      onDblClick={(e) => {
+        if (e.target === e.currentTarget) props.onMaximize();
+      }}
+    >
       <button
         type="button"
         class={iconBtnClass}
@@ -302,6 +317,38 @@ export function NavBar(props: NavBarProps) {
       >
         <Settings size={15} stroke-width={2} />
       </button>
+
+      <Show when={props.verticalTabs}>
+        <div class="-mr-2.5 ml-0.5 flex h-full shrink-0 items-stretch">
+          <button
+            type="button"
+            class="inline-flex h-full w-10 cursor-pointer items-center justify-center bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
+            title="Minimize"
+            aria-label="Minimize"
+            onClick={props.onMinimize}
+          >
+            <Minus size={13} stroke-width={1.75} />
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-full w-10 cursor-pointer items-center justify-center bg-transparent text-text-icon transition-colors hover:bg-bg-hover hover:text-text-strong"
+            title="Maximize / Restore"
+            aria-label="Maximize / Restore"
+            onClick={props.onMaximize}
+          >
+            <Square size={10} stroke-width={1.75} />
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-full w-10 cursor-pointer items-center justify-center bg-transparent text-text-icon transition-colors hover:bg-[#e81123] hover:text-white"
+            title="Close"
+            aria-label="Close"
+            onClick={props.onCloseWindow}
+          >
+            <X size={13} stroke-width={1.75} />
+          </button>
+        </div>
+      </Show>
 
       <div
         class="absolute bottom-0 left-0 h-0.5 bg-gradient-to-r from-sky-400 to-indigo-500 transition-opacity"

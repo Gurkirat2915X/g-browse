@@ -10,6 +10,7 @@ import {
   FolderOpen,
   History,
   Lock,
+  PanelLeft,
   RefreshCw,
   Search,
   Settings,
@@ -33,6 +34,7 @@ import {
 
 type Section =
   | "settings"
+  | "appearance"
   | "gshield"
   | "permissions"
   | "privacy"
@@ -249,6 +251,8 @@ export function SettingsApp() {
     gshield_rules: 0,
     downloads_dir: "",
     search_suggestions: false,
+    vertical_tabs: false,
+    vertical_tabs_auto_collapse: true,
   });
   const incognito = () => document.documentElement.dataset.incognito === "true";
   const toggleSearchSuggestions = () => {
@@ -256,6 +260,17 @@ export function SettingsApp() {
     const enabled = !(data().search_suggestions ?? false);
     setData((prev) => ({ ...prev, search_suggestions: enabled }));
     postIpc({ type: "set_search_suggestions", enabled });
+  };
+  const toggleVerticalTabs = () => {
+    const enabled = !(data().vertical_tabs ?? false);
+    setData((prev) => ({ ...prev, vertical_tabs: enabled }));
+    postIpc({ type: "set_vertical_tabs", enabled });
+  };
+  const toggleVerticalTabsAutoCollapse = () => {
+    if (!(data().vertical_tabs ?? false)) return;
+    const enabled = !(data().vertical_tabs_auto_collapse ?? true);
+    setData((prev) => ({ ...prev, vertical_tabs_auto_collapse: enabled }));
+    postIpc({ type: "set_vertical_tabs_auto_collapse", enabled });
   };
   const [update, setUpdate] = createSignal<UpdateState>({ status: "idle" });
   const [gshieldState, setGShieldState] = createSignal<GShieldState | null>(null);
@@ -321,6 +336,7 @@ export function SettingsApp() {
     window.__gbrowseSetSettingsSection = (next) => {
       if (
         next === "settings" ||
+        next === "appearance" ||
         next === "gshield" ||
         next === "permissions" ||
         next === "privacy" ||
@@ -353,6 +369,10 @@ export function SettingsApp() {
         <button type="button" class={navBtnClass(section() === "settings")} onClick={() => setSection("settings")}>
           <Settings size={15} stroke-width={2} />
           Settings
+        </button>
+        <button type="button" class={navBtnClass(section() === "appearance")} onClick={() => setSection("appearance")}>
+          <PanelLeft size={15} stroke-width={2} />
+          Appearance
         </button>
         <button type="button" class={navBtnClass(section() === "gshield")} onClick={() => setSection("gshield")}>
           <Shield size={15} stroke-width={2} />
@@ -446,16 +466,6 @@ export function SettingsApp() {
 
             <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
               <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span class="text-[13px] font-semibold text-text-strong">Theme</span>
-                <span class="text-[11px] text-text-muted">
-                  Follows Windows system Light / Dark mode automatically
-                </span>
-              </div>
-              <span class="text-[11px] text-text-muted">System</span>
-            </div>
-
-            <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
-              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                 <span class="text-[13px] font-semibold text-text-strong">Downloads</span>
                 <span class="truncate text-[11px] text-text-muted">
                   {data().downloads_dir || "Default Downloads folder"}
@@ -479,6 +489,85 @@ export function SettingsApp() {
                 </span>
               </div>
               <span class="text-[11px] text-text-muted">On</span>
+            </div>
+          </div>
+        </Show>
+
+        <Show when={section() === "appearance"}>
+          <div class="flex items-center justify-between gap-3">
+            <h1 class="text-[22px] font-bold text-text-strong">Appearance</h1>
+          </div>
+          <div class="overflow-hidden rounded-xl border border-border bg-bg-panel">
+            <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
+              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span class="text-[13px] font-semibold text-text-strong">Theme</span>
+                <span class="text-[11px] text-text-muted">
+                  Follows Windows system Light / Dark mode automatically
+                </span>
+              </div>
+              <span class="text-[11px] text-text-muted">System</span>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 border-b border-border-soft px-4 py-3.5">
+              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span class="text-[13px] font-semibold text-text-strong">Vertical tabs</span>
+                <span class="text-[11px] text-text-muted">
+                  Show tabs in a left sidebar instead of the top tab strip. Applies to
+                  Incognito windows too.
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={data().vertical_tabs ? "true" : "false"}
+                aria-label="Vertical tabs"
+                title="Toggle vertical tabs sidebar"
+                class="site-switch relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none p-0"
+                onClick={toggleVerticalTabs}
+              >
+                <span
+                  class="motion-switch-knob absolute top-[3px] left-[3px] h-[18px] w-[18px] rounded-full bg-white shadow"
+                  style={{ "--switch-travel": "20px" }}
+                />
+              </button>
+            </div>
+
+            <div
+              class="flex items-center justify-between gap-3 px-4 py-3.5"
+              classList={{ "opacity-55": !data().vertical_tabs }}
+            >
+              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span class="text-[13px] font-semibold text-text-strong">
+                  Collapse sidebar until hovered
+                </span>
+                <span class="text-[11px] text-text-muted">
+                  Show only site icons when the pointer is away from the sidebar; expand on
+                  hover to reveal full tab titles.
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={
+                  data().vertical_tabs && (data().vertical_tabs_auto_collapse ?? true)
+                    ? "true"
+                    : "false"
+                }
+                aria-label="Collapse vertical tabs until hovered"
+                title={
+                  data().vertical_tabs
+                    ? "Toggle sidebar auto-collapse"
+                    : "Enable vertical tabs first"
+                }
+                disabled={!data().vertical_tabs}
+                class="site-switch relative h-6 w-11 shrink-0 cursor-pointer rounded-full border-none p-0 disabled:cursor-default"
+                onClick={toggleVerticalTabsAutoCollapse}
+              >
+                <span
+                  class="motion-switch-knob absolute top-[3px] left-[3px] h-[18px] w-[18px] rounded-full bg-white shadow"
+                  style={{ "--switch-travel": "20px" }}
+                />
+              </button>
             </div>
           </div>
         </Show>

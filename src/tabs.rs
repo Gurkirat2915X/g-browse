@@ -1014,6 +1014,8 @@ impl TabManager {
                         | Some("remove_permission")
                         | Some("clear_permissions")
                         | Some("set_search_suggestions")
+                        | Some("set_vertical_tabs")
+                        | Some("set_vertical_tabs_auto_collapse")
                         | Some("check_updates")
                         | Some("restart_to_update")
                         | Some("toggle_gshield_global")
@@ -1219,8 +1221,8 @@ impl TabManager {
         Ok(())
     }
 
-    pub fn resize_active(&self, width: f64, height: f64, toolbar_height: f64) {
-        let rect = content_rect(width, height, toolbar_height);
+    pub fn resize_active(&self, width: f64, height: f64, toolbar_height: f64, sidebar_width: f64) {
+        let rect = content_rect(width, height, toolbar_height, sidebar_width);
         if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
             let _ = wv.set_bounds(rect);
         }

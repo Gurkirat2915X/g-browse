@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::permissions::{
     PermissionDecision, PermissionMap, host_from_origin, info_for_kind, load_permissions,
@@ -322,6 +322,9 @@ pub struct Storage {
     permissions: Arc<Mutex<PermissionMap>>,
     persist_permissions: bool,
     search_suggestions: bool,
+    vertical_tabs: bool,
+    vertical_tabs_auto_collapse: bool,
+    preferences: Map<String, Value>,
     writer_tx: Option<Sender<(PathBuf, Value)>>,
     writer_handle: Option<JoinHandle<()>>,
 }
@@ -339,17 +342,31 @@ impl Storage {
         } else {
             load_permissions(&dir.join("permissions.json"))
         };
+        let preferences = fs::read_to_string(dir.join("preferences.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val.as_object().cloned())
+            .unwrap_or_default();
         // Web search autocomplete is opt-in, off by default, and never enabled
         // in Incognito windows.
         let search_suggestions = if incognito {
             false
         } else {
-            fs::read_to_string(dir.join("preferences.json"))
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|val| val.get("search_suggestions").and_then(Value::as_bool))
+            preferences
+                .get("search_suggestions")
+                .and_then(Value::as_bool)
                 .unwrap_or(false)
         };
+        // Vertical tabs are an appearance preference and apply to every window,
+        // including Incognito.
+        let vertical_tabs = preferences
+            .get("vertical_tabs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let vertical_tabs_auto_collapse = preferences
+            .get("vertical_tabs_auto_collapse")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let (tx, rx) = mpsc::channel::<(PathBuf, Value)>();
         let writer_handle = thread::Builder::new()
@@ -368,6 +385,9 @@ impl Storage {
             permissions: Arc::new(Mutex::new(stored_permissions)),
             persist_permissions: !incognito,
             search_suggestions,
+            vertical_tabs,
+            vertical_tabs_auto_collapse,
+            preferences,
             writer_tx: Some(tx),
             writer_handle,
         }
@@ -375,6 +395,18 @@ impl Storage {
 
     pub fn search_suggestions_enabled(&self) -> bool {
         self.search_suggestions
+    }
+
+    pub fn vertical_tabs_enabled(&self) -> bool {
+        self.vertical_tabs
+    }
+
+    pub fn vertical_tabs_auto_collapse(&self) -> bool {
+        self.vertical_tabs_auto_collapse
+    }
+
+    fn persist_preferences(&self) {
+        self.write_async("preferences.json", Value::Object(self.preferences.clone()));
     }
 
     /// Persists the opt-in web autocomplete preference. Incognito windows
@@ -385,7 +417,25 @@ impl Storage {
             return;
         }
         self.search_suggestions = enabled;
-        self.write_async("preferences.json", json!({ "search_suggestions": enabled }));
+        self.preferences
+            .insert("search_suggestions".to_string(), json!(enabled));
+        self.persist_preferences();
+    }
+
+    /// Appearance preference: applies to Incognito windows as well, and keeps
+    /// every other preference key intact when writing.
+    pub fn set_vertical_tabs(&mut self, enabled: bool) {
+        self.vertical_tabs = enabled;
+        self.preferences
+            .insert("vertical_tabs".to_string(), json!(enabled));
+        self.persist_preferences();
+    }
+
+    pub fn set_vertical_tabs_auto_collapse(&mut self, enabled: bool) {
+        self.vertical_tabs_auto_collapse = enabled;
+        self.preferences
+            .insert("vertical_tabs_auto_collapse".to_string(), json!(enabled));
+        self.persist_preferences();
     }
 
     pub fn permission_handle(&self) -> Arc<Mutex<PermissionMap>> {
@@ -990,6 +1040,9 @@ mod tests {
             permissions: Arc::new(Mutex::new(PermissionMap::new())),
             persist_permissions: false,
             search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
         }
@@ -1105,6 +1158,9 @@ mod tests {
             permissions: Arc::new(Mutex::new(PermissionMap::new())),
             persist_permissions: true,
             search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
         };
@@ -1121,6 +1177,9 @@ mod tests {
             permissions: Arc::new(Mutex::new(PermissionMap::new())),
             persist_permissions: false,
             search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
         };
@@ -1128,6 +1187,45 @@ mod tests {
         assert!(!incognito.search_suggestions_enabled());
         let raw_after = fs::read_to_string(dir.join("preferences.json")).unwrap();
         assert_eq!(raw, raw_after, "incognito never rewrites preferences");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vertical_tabs_preferences_persist_and_apply_in_incognito() {
+        let dir =
+            std::env::temp_dir().join(format!("g-browse-vtabs-prefs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut preferences = Map::new();
+        preferences.insert("search_suggestions".to_string(), json!(true));
+        let mut s = Storage {
+            dir: dir.clone(),
+            history: vec![],
+            bookmarks: vec![],
+            permissions: Arc::new(Mutex::new(PermissionMap::new())),
+            persist_permissions: false,
+            search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            preferences,
+            writer_tx: None,
+            writer_handle: None,
+        };
+        assert!(!s.vertical_tabs_enabled());
+        assert!(s.vertical_tabs_auto_collapse());
+        s.set_vertical_tabs(true);
+        s.set_vertical_tabs_auto_collapse(false);
+        assert!(s.vertical_tabs_enabled());
+        assert!(!s.vertical_tabs_auto_collapse());
+        let raw = fs::read_to_string(dir.join("preferences.json")).unwrap();
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["vertical_tabs"], json!(true));
+        assert_eq!(val["vertical_tabs_auto_collapse"], json!(false));
+        assert_eq!(
+            val["search_suggestions"],
+            json!(true),
+            "appearance toggle preserves unrelated preferences"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1213,6 +1311,9 @@ mod tests {
             permissions: Arc::new(Mutex::new(PermissionMap::new())),
             persist_permissions: false,
             search_suggestions: false,
+            vertical_tabs: false,
+            vertical_tabs_auto_collapse: true,
+            preferences: Map::new(),
             writer_tx: None,
             writer_handle: None,
         };

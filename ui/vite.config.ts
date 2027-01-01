@@ -19,9 +19,11 @@ export default defineConfig(({ mode }) => {
                 ? "site-menu.html"
                 : mode === "suggestions"
                   ? "suggestions.html"
-                  : mode === "island"
-                    ? "island.html"
-                    : "toolbar.html";
+                  : mode === "sidebar"
+                    ? "sidebar.html"
+                    : mode === "island"
+                      ? "island.html"
+                      : "toolbar.html";
 
   return {
     plugins: [tailwindcss(), solid(), viteSingleFile()],

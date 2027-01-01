@@ -12,6 +12,7 @@ import {
 } from "./ipc";
 
 const BASE_HEIGHT = 82;
+const VERTICAL_BASE_HEIGHT = 44;
 const FIND_HEIGHT = 38;
 const TOOLBAR_PANEL_EXIT_MS = 150;
 
@@ -34,6 +35,7 @@ export interface ToolbarBridge {
   isLoading: Accessor<boolean>;
   isBookmarked: Accessor<boolean>;
   incognito: Accessor<boolean>;
+  verticalTabs: Accessor<boolean>;
   canGoBack: Accessor<boolean>;
   canGoForward: Accessor<boolean>;
   gshieldEnabled: Accessor<boolean>;
@@ -160,7 +162,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   // The toolbar height never grows for suggestions: they render in a separate
   // floating WebView popup over the page (like G-Shield / media popups).
   createEffect(() => {
-    let height = BASE_HEIGHT;
+    let height = bridge.verticalTabs() ? VERTICAL_BASE_HEIGHT : BASE_HEIGHT;
     if (findMounted()) height += FIND_HEIGHT;
     postIpc({ type: "toolbar_height", height });
   });
@@ -362,23 +364,33 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   };
 
   return (
-    <div class="flex w-full flex-col">
-      <TabStrip
-        tabs={bridge.tabs()}
-        activeId={bridge.activeId()}
-        incognito={bridge.incognito()}
-        onSelect={(id) => postIpc({ type: "select_tab", id })}
-        onClose={(id) => postIpc({ type: "close_tab", id })}
-        onToggleMute={(id) => postIpc({ type: "toggle_mute", id })}
-        onReorder={(from_id, to_id) => postIpc({ type: "reorder_tab", from_id, to_id })}
-        onNewTab={() => postIpc({ type: "new_tab" })}
+    <div
+      class="flex w-full flex-col"
+      data-vertical-tabs={bridge.verticalTabs() ? "true" : "false"}
+    >
+      <Show when={!bridge.verticalTabs()}>
+        <TabStrip
+          tabs={bridge.tabs()}
+          activeId={bridge.activeId()}
+          incognito={bridge.incognito()}
+          onSelect={(id) => postIpc({ type: "select_tab", id })}
+          onClose={(id) => postIpc({ type: "close_tab", id })}
+          onToggleMute={(id) => postIpc({ type: "toggle_mute", id })}
+          onReorder={(from_id, to_id) => postIpc({ type: "reorder_tab", from_id, to_id })}
+          onNewTab={() => postIpc({ type: "new_tab" })}
+          onMinimize={() => postIpc({ type: "win_minimize" })}
+          onMaximize={() => postIpc({ type: "win_maximize" })}
+          onCloseWindow={() => postIpc({ type: "win_close" })}
+          onDragStart={() => postIpc({ type: "win_drag" })}
+        />
+      </Show>
+
+      <NavBar
+        verticalTabs={bridge.verticalTabs()}
         onMinimize={() => postIpc({ type: "win_minimize" })}
         onMaximize={() => postIpc({ type: "win_maximize" })}
         onCloseWindow={() => postIpc({ type: "win_close" })}
         onDragStart={() => postIpc({ type: "win_drag" })}
-      />
-
-      <NavBar
         url={bridge.url()}
         isLoading={bridge.isLoading()}
         isBookmarked={bridge.isBookmarked()}

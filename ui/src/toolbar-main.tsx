@@ -56,6 +56,7 @@ const [url, setUrl] = createSignal("");
 const [isLoading, setIsLoading] = createSignal(false);
 const [isBookmarked, setIsBookmarked] = createSignal(false);
 const [incognito, setIncognito] = createSignal(false);
+const [verticalTabs, setVerticalTabs] = createSignal(false);
 const [canGoBack, setCanGoBack] = createSignal(false);
 const [canGoForward, setCanGoForward] = createSignal(false);
 
@@ -145,6 +146,7 @@ const bridge: ToolbarBridge = {
   isLoading,
   isBookmarked,
   incognito,
+  verticalTabs,
   canGoBack,
   canGoForward,
   gshieldEnabled,
@@ -235,6 +237,10 @@ window.__gbrowseSetBookmarked = (bookmarked) => {
 window.__gbrowseSetNavState = (back, fwd) => {
   setCanGoBack(Boolean(back));
   setCanGoForward(Boolean(fwd));
+};
+
+window.__gbrowseSetVerticalTabs = (enabled) => {
+  setVerticalTabs(Boolean(enabled));
 };
 
 window.__gbrowseSetIncognito = (on) => {

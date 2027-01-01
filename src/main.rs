@@ -36,6 +36,7 @@ use tabs::TabManager;
 use updater::{CURRENT_VERSION, UpdateStatus};
 
 const BASE_TOOLBAR_HEIGHT: f64 = 82.0;
+const VERTICAL_TOOLBAR_HEIGHT: f64 = 44.0;
 const GSHIELD_POPUP_WIDTH: f64 = 352.0;
 const GSHIELD_POPUP_HEIGHT: f64 = 430.0;
 const DOWNLOADS_POPUP_WIDTH: f64 = 330.0;
@@ -47,6 +48,8 @@ const PERMISSION_POPUP_HEIGHT: f64 = 212.0;
 const SITE_MENU_POPUP_WIDTH: f64 = 368.0;
 const SITE_MENU_POPUP_HEIGHT: f64 = 380.0;
 const SUGGESTIONS_POPUP_MAX_HEIGHT: f64 = 248.0;
+const SIDEBAR_WIDTH_FULL: f64 = 220.0;
+const SIDEBAR_WIDTH_RAIL: f64 = 52.0;
 /// Time the popup CLOSE animation takes before the WebView is hidden.
 /// Keep in sync with `--motion-popup-close` in motion.css.
 const POPUP_CLOSE_ANIM_MS: u64 = 150;
@@ -60,11 +63,16 @@ pub enum PopupKind {
     Permission,
 }
 
-fn suggestions_popup_rect(window_width: f64, toolbar_height: f64, height: f64) -> Rect {
+fn suggestions_popup_rect(
+    window_width: f64,
+    sidebar_width: f64,
+    toolbar_height: f64,
+    height: f64,
+) -> Rect {
     Rect {
-        position: LogicalPosition::new(0.0, toolbar_height).into(),
+        position: LogicalPosition::new(sidebar_width.max(0.0), toolbar_height).into(),
         size: LogicalSize::new(
-            window_width.max(1.0),
+            (window_width - sidebar_width).max(1.0),
             height.clamp(1.0, SUGGESTIONS_POPUP_MAX_HEIGHT),
         )
         .into(),
@@ -206,9 +214,9 @@ fn push_settings_section(manager: &TabManager, settings_file_url: &str, section:
     }
 }
 
-fn permission_popup_rect(_window_width: f64, toolbar_height: f64) -> Rect {
+fn permission_popup_rect(sidebar_width: f64, toolbar_height: f64) -> Rect {
     Rect {
-        position: LogicalPosition::new(12.0, toolbar_height + 8.0).into(),
+        position: LogicalPosition::new(sidebar_width.max(0.0) + 12.0, toolbar_height + 8.0).into(),
         size: LogicalSize::new(PERMISSION_POPUP_WIDTH, PERMISSION_POPUP_HEIGHT).into(),
     }
 }
@@ -491,20 +499,50 @@ fn apply_tab_url(
 fn toolbar_rect(width: f64, toolbar_height: f64) -> Rect {
     Rect {
         position: LogicalPosition::new(0.0, 0.0).into(),
-        size: LogicalSize::new(width.max(1.0), toolbar_height.max(BASE_TOOLBAR_HEIGHT)).into(),
+        size: LogicalSize::new(width.max(1.0), toolbar_height.max(VERTICAL_TOOLBAR_HEIGHT)).into(),
     }
 }
 
-pub fn content_rect(width: f64, height: f64, toolbar_height: f64) -> Rect {
+pub fn content_rect(width: f64, height: f64, toolbar_height: f64, sidebar_width: f64) -> Rect {
+    let left = sidebar_width.clamp(0.0, (width - 1.0).max(0.0));
+    Rect {
+        position: LogicalPosition::new(left, toolbar_height).into(),
+        size: LogicalSize::new((width - left).max(1.0), (height - toolbar_height).max(1.0)).into(),
+    }
+}
+
+fn sidebar_rect(width: f64, window_height: f64, toolbar_height: f64) -> Rect {
     Rect {
         position: LogicalPosition::new(0.0, toolbar_height).into(),
-        size: LogicalSize::new(width.max(1.0), (height - toolbar_height).max(1.0)).into(),
+        size: LogicalSize::new(width.max(1.0), (window_height - toolbar_height).max(1.0)).into(),
     }
 }
 
+fn sidebar_resting_width(storage: &Storage) -> f64 {
+    if !storage.vertical_tabs_enabled() {
+        0.0
+    } else if storage.vertical_tabs_auto_collapse() {
+        SIDEBAR_WIDTH_RAIL
+    } else {
+        SIDEBAR_WIDTH_FULL
+    }
+}
+
+fn sidebar_current_width(storage: &Storage, hovered: bool) -> f64 {
+    if !storage.vertical_tabs_enabled() {
+        0.0
+    } else if storage.vertical_tabs_auto_collapse() && !hovered {
+        SIDEBAR_WIDTH_RAIL
+    } else {
+        SIDEBAR_WIDTH_FULL
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_toolbar(
     toolbar: &WebView,
     gshield_popup: &WebView,
+    sidebar: &WebView,
     manager: &TabManager,
     storage: &Storage,
     gshield: &GShieldEngine,
@@ -515,11 +553,16 @@ fn sync_toolbar(
     // ExecuteScript round-trip to the toolbar WebView2 is a synchronous COM
     // call on the UI thread, and sync_toolbar fires on many navigation events.
     let mut script = String::new();
+    let mut sidebar_script = String::new();
     if let Ok(payload) = serde_json::to_string(&manager.tabs_json()) {
-        script.push_str(&format!(
-            "window.__gbrowseSetTabs && window.__gbrowseSetTabs({payload});\n"
-        ));
+        let tabs_call = format!("window.__gbrowseSetTabs && window.__gbrowseSetTabs({payload});\n");
+        script.push_str(&tabs_call);
+        sidebar_script.push_str(&tabs_call);
     }
+    script.push_str(&format!(
+        "window.__gbrowseSetVerticalTabs && window.__gbrowseSetVerticalTabs({});\n",
+        storage.vertical_tabs_enabled()
+    ));
     let mut popup_script: Option<String> = None;
     if let Some(active) = manager.active_tab() {
         let on_home = is_home_url(&active.url, home_file_url);
@@ -581,6 +624,9 @@ fn sync_toolbar(
     if !script.is_empty() {
         let _ = toolbar.evaluate_script(&script);
     }
+    if !sidebar_script.is_empty() {
+        let _ = sidebar.evaluate_script(&sidebar_script);
+    }
     if let Some(update) = popup_script {
         let _ = gshield_popup.evaluate_script(&update);
     }
@@ -601,6 +647,8 @@ fn push_settings_data(
         "gshield_rules": gshield.rules_count(),
         "downloads_dir": downloads_dir().to_string_lossy(),
         "search_suggestions": storage.search_suggestions_enabled(),
+        "vertical_tabs": storage.vertical_tabs_enabled(),
+        "vertical_tabs_auto_collapse": storage.vertical_tabs_auto_collapse(),
     });
     let Ok(encoded) = serde_json::to_string(&payload) else {
         return;
@@ -858,10 +906,7 @@ fn main() -> wry::Result<()> {
     let permission_popup =
         tabs::debug_port_builder(permission_popup_builder, "GBROWSE_SHELL_DEBUG_PORT")
             .with_html(include_str!("../ui/dist/permission.html"))
-            .with_bounds(permission_popup_rect(
-                initial_size.width,
-                current_toolbar_height,
-            ))
+            .with_bounds(permission_popup_rect(0.0, current_toolbar_height))
             .with_ipc_handler(move |req| {
                 let _ = permission_popup_proxy
                     .send_event(UserEvent::ToolbarIpc(req.body().to_string()));
@@ -909,6 +954,7 @@ fn main() -> wry::Result<()> {
             .with_html(include_str!("../ui/dist/suggestions.html"))
             .with_bounds(suggestions_popup_rect(
                 initial_size.width,
+                0.0,
                 current_toolbar_height,
                 40.0,
             ))
@@ -1028,6 +1074,10 @@ fn main() -> wry::Result<()> {
 
     // Load session, history & bookmarks (debounced saves for smooth browsing; skipped in Incognito)
     let mut storage = Storage::load(incognito);
+    if storage.vertical_tabs_enabled() {
+        current_toolbar_height = VERTICAL_TOOLBAR_HEIGHT;
+        let _ = toolbar.set_bounds(toolbar_rect(initial_size.width, current_toolbar_height));
+    }
     let permission_store = storage.permission_handle();
     let permission_broker = PermissionBroker::new();
     let mut session_dirty = false;
@@ -1073,10 +1123,12 @@ fn main() -> wry::Result<()> {
         }
         active
     };
+    let initial_sidebar_width = sidebar_resting_width(&storage);
     let bounds = content_rect(
         initial_size.width,
         initial_size.height,
         current_toolbar_height,
+        initial_sidebar_width,
     );
     manager.activate(
         initial_active,
@@ -1091,6 +1143,30 @@ fn main() -> wry::Result<()> {
         incognito,
         bounds,
     )?;
+
+    // Vertical tabs sidebar (left, below the toolbar). Created after the
+    // active page so hover-expanding the rail layers it over the page.
+    let sidebar_proxy = proxy.clone();
+    let sidebar_builder = tabs::with_system_theme(WebViewBuilder::new(), incognito);
+    let sidebar_builder = if incognito {
+        sidebar_builder.with_initialization_script("window.__gbrowseInitialIncognito = true;")
+    } else {
+        sidebar_builder
+    };
+    let sidebar = tabs::debug_port_builder(sidebar_builder, "GBROWSE_SHELL_DEBUG_PORT")
+        .with_html(include_str!("../ui/dist/sidebar.html"))
+        .with_bounds(sidebar_rect(
+            sidebar_current_width(&storage, false),
+            initial_size.height,
+            current_toolbar_height,
+        ))
+        .with_ipc_handler(move |req| {
+            let _ = sidebar_proxy.send_event(UserEvent::ToolbarIpc(req.body().to_string()));
+        })
+        .build_as_child(&window)?;
+    let _ = sidebar.set_visible(storage.vertical_tabs_enabled());
+    let mut sidebar_hovered = false;
+
     if incognito {
         let _ = toolbar
             .evaluate_script("window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);");
@@ -1105,6 +1181,7 @@ fn main() -> wry::Result<()> {
     sync_toolbar(
         &toolbar,
         &gshield_popup,
+        &sidebar,
         &manager,
         &storage,
         &gshield,
@@ -1122,10 +1199,36 @@ fn main() -> wry::Result<()> {
                             gb_open: bool,
                             dl_open: bool,
                             perm_open: bool,
-                            site_open: bool| {
+                            site_open: bool,
+                            sidebar: &WebView,
+                            vertical_tabs: bool,
+                            auto_collapse: bool,
+                            sidebar_hovered: bool,
+                            fullscreen: bool| {
             let sz = window_logical();
+            let resting = if vertical_tabs {
+                if auto_collapse {
+                    SIDEBAR_WIDTH_RAIL
+                } else {
+                    SIDEBAR_WIDTH_FULL
+                }
+            } else {
+                0.0
+            };
             let _ = toolbar.set_bounds(toolbar_rect(sz.width, tb_height));
-            manager.resize_active(sz.width, sz.height, tb_height);
+            if vertical_tabs && !fullscreen {
+                let width = if auto_collapse && !sidebar_hovered {
+                    SIDEBAR_WIDTH_RAIL
+                } else {
+                    SIDEBAR_WIDTH_FULL
+                };
+                let _ = sidebar.set_bounds(sidebar_rect(width, sz.height, tb_height));
+                let _ = sidebar.set_visible(true);
+                tabs::bring_to_front(sidebar);
+            } else {
+                let _ = sidebar.set_visible(false);
+            }
+            manager.resize_active(sz.width, sz.height, tb_height, resting);
             tabs::bring_to_front(toolbar);
             if gb_open {
                 let _ = gshield_popup.set_bounds(gshield_popup_rect(sz.width, tb_height));
@@ -1136,7 +1239,7 @@ fn main() -> wry::Result<()> {
                 tabs::bring_to_front(&downloads_popup);
             }
             if perm_open {
-                let _ = permission_popup.set_bounds(permission_popup_rect(sz.width, tb_height));
+                let _ = permission_popup.set_bounds(permission_popup_rect(resting, tb_height));
                 tabs::bring_to_front(&permission_popup);
             }
             if site_open {
@@ -1325,9 +1428,10 @@ fn main() -> wry::Result<()> {
                                     "window.__gbrowseSetPermissionPrompt && window.__gbrowseSetPermissionPrompt({encoded});"
                                 ));
                             }
-                            let sz = window_logical();
-                            let _ = permission_popup
-                                .set_bounds(permission_popup_rect(sz.width, current_toolbar_height));
+                            let _ = permission_popup.set_bounds(permission_popup_rect(
+                                sidebar_resting_width(&storage),
+                                current_toolbar_height,
+                            ));
                             permission_close_token = permission_close_token.wrapping_add(1);
                             let _ = permission_popup.set_visible(true);
                             permission_popup_open = true;
@@ -1363,7 +1467,12 @@ fn main() -> wry::Result<()> {
                     }
                 } else {
                     let sz = window_logical();
-                    content_rect(sz.width, sz.height, current_toolbar_height)
+                    content_rect(
+                        sz.width,
+                        sz.height,
+                        current_toolbar_height,
+                        sidebar_resting_width(&storage),
+                    )
                 };
                 let _ = manager.activate(
                     idx,
@@ -1385,6 +1494,8 @@ fn main() -> wry::Result<()> {
                         );
                         tabs::bring_to_front(wv);
                     }
+                } else if storage.vertical_tabs_enabled() {
+                    tabs::bring_to_front(&sidebar);
                 }
                 if $save && !incognito {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
@@ -1412,9 +1523,7 @@ fn main() -> wry::Result<()> {
                     island_popup_open = false;
                     let _ = island_popup.set_visible(false);
                 }
-                sync_toolbar(
-                    &toolbar,
-                    &gshield_popup,
+                sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                     &manager,
                     &storage,
                     &gshield,
@@ -1523,7 +1632,7 @@ fn main() -> wry::Result<()> {
                 if let Some(tab) = manager.active_tab_mut() {
                     tab.is_loading = false;
                 }
-                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
             }
             "home" => {
                 hide_site_menu!();
@@ -1543,7 +1652,7 @@ fn main() -> wry::Result<()> {
                 if !incognito {
                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                 }
-                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
                 refresh_permission_prompt!();
             }
             "focus_url" => {
@@ -1575,7 +1684,7 @@ fn main() -> wry::Result<()> {
                         permission_broker.deny_tab(tab_id);
                     }
                 push_gshield_state_to_tabs(&manager, &gshield);
-                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
                 refresh_permission_prompt!();
             }
             "open_filters" => {
@@ -1684,9 +1793,7 @@ fn main() -> wry::Result<()> {
                 gshield.toggle_global();
                 push_gshield_state_to_tabs(&manager, &gshield);
                 push_settings_data(&manager, &storage, &gshield, &settings_url);
-                sync_toolbar(
-                    &toolbar,
-                    &gshield_popup,
+                sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                     &manager,
                     &storage,
                     &gshield,
@@ -1739,8 +1846,24 @@ fn main() -> wry::Result<()> {
                         });
                     }
                 } else {
+                    let resting = sidebar_resting_width(&storage);
                     let _ = toolbar.set_bounds(toolbar_rect(logical.width, current_toolbar_height));
-                    manager.resize_active(logical.width, logical.height, current_toolbar_height);
+                    if storage.vertical_tabs_enabled() {
+                        let width = sidebar_current_width(&storage, sidebar_hovered);
+                        let _ = sidebar.set_bounds(sidebar_rect(
+                            width,
+                            logical.height,
+                            current_toolbar_height,
+                        ));
+                        let _ = sidebar.set_visible(true);
+                        tabs::bring_to_front(&sidebar);
+                    }
+                    manager.resize_active(
+                        logical.width,
+                        logical.height,
+                        current_toolbar_height,
+                        resting,
+                    );
                     if gshield_popup_open {
                         let _ = gshield_popup
                             .set_bounds(gshield_popup_rect(logical.width, current_toolbar_height));
@@ -1764,10 +1887,8 @@ fn main() -> wry::Result<()> {
                         tabs::bring_to_front(&island_popup);
                     }
                     if permission_popup_open {
-                        let _ = permission_popup.set_bounds(permission_popup_rect(
-                            logical.width,
-                            current_toolbar_height,
-                        ));
+                        let _ = permission_popup
+                            .set_bounds(permission_popup_rect(resting, current_toolbar_height));
                         tabs::bring_to_front(&permission_popup);
                     }
                     if site_menu_popup_open {
@@ -1781,6 +1902,7 @@ fn main() -> wry::Result<()> {
                     if suggestions_popup_open {
                         let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
                             logical.width,
+                            resting,
                             current_toolbar_height,
                             suggestions_popup_height,
                         ));
@@ -1838,7 +1960,7 @@ fn main() -> wry::Result<()> {
                                 if !incognito {
                                     storage.save_session(&manager.saved_tabs(), manager.active_index);
                                 }
-                                sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                                sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
                                 refresh_permission_prompt!();
                             }
                         }
@@ -1941,6 +2063,7 @@ fn main() -> wry::Result<()> {
                                 let sz = window_logical();
                                 let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
                                     sz.width,
+                                    sidebar_resting_width(&storage),
                                     current_toolbar_height,
                                     suggestions_popup_height,
                                 ));
@@ -2018,9 +2141,7 @@ fn main() -> wry::Result<()> {
                             force_hide_downloads!();
                             force_hide_island!();
                             force_hide_site_menu!();
-                            sync_toolbar(
-                                &toolbar,
-                                &gshield_popup,
+                            sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                                 &manager,
                                 &storage,
                                 &gshield,
@@ -2404,6 +2525,88 @@ fn main() -> wry::Result<()> {
                             push_settings_data(&manager, &storage, &gshield, &settings_url);
                         }
                     }
+                    Some("set_vertical_tabs") => {
+                        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+                            storage.set_vertical_tabs(enabled);
+                            sidebar_hovered = false;
+                            apply_layout(
+                                &toolbar,
+                                &manager,
+                                current_toolbar_height,
+                                gshield_popup_open,
+                                downloads_popup_open,
+                                permission_popup_open,
+                                site_menu_popup_open,
+                                &sidebar,
+                                storage.vertical_tabs_enabled(),
+                                storage.vertical_tabs_auto_collapse(),
+                                sidebar_hovered,
+                                is_fullscreen,
+                            );
+                            if suggestions_popup_open {
+                                let sz = window_logical();
+                                let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
+                                    sz.width,
+                                    sidebar_resting_width(&storage),
+                                    current_toolbar_height,
+                                    suggestions_popup_height,
+                                ));
+                                tabs::bring_to_front(&suggestions_popup);
+                            }
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                            sync_toolbar(
+                                &toolbar,
+                                &gshield_popup,
+                                &sidebar,
+                                &manager,
+                                &storage,
+                                &gshield,
+                                &home_url,
+                                &settings_url,
+                            );
+                        }
+                    }
+                    Some("set_vertical_tabs_auto_collapse") => {
+                        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+                            storage.set_vertical_tabs_auto_collapse(enabled);
+                            sidebar_hovered = false;
+                            apply_layout(
+                                &toolbar,
+                                &manager,
+                                current_toolbar_height,
+                                gshield_popup_open,
+                                downloads_popup_open,
+                                permission_popup_open,
+                                site_menu_popup_open,
+                                &sidebar,
+                                storage.vertical_tabs_enabled(),
+                                storage.vertical_tabs_auto_collapse(),
+                                sidebar_hovered,
+                                is_fullscreen,
+                            );
+                            if suggestions_popup_open {
+                                let sz = window_logical();
+                                let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
+                                    sz.width,
+                                    sidebar_resting_width(&storage),
+                                    current_toolbar_height,
+                                    suggestions_popup_height,
+                                ));
+                                tabs::bring_to_front(&suggestions_popup);
+                            }
+                            push_settings_data(&manager, &storage, &gshield, &settings_url);
+                            sync_toolbar(
+                                &toolbar,
+                                &gshield_popup,
+                                &sidebar,
+                                &manager,
+                                &storage,
+                                &gshield,
+                                &home_url,
+                                &settings_url,
+                            );
+                        }
+                    }
                     Some("toggle_mute") => {
                         if let Some(id) = value.get("id").and_then(Value::as_u64)
                             && let Some(idx) = manager.find_index_by_id(id)
@@ -2414,9 +2617,7 @@ fn main() -> wry::Result<()> {
                                 tabs::set_webview_muted(wv, tab.is_muted);
                             }
                             sync_now_playing(&toolbar, &island_popup, &manager, &audio_stack, last_audio_tab_id);
-                            sync_toolbar(
-                                &toolbar,
-                                &gshield_popup,
+                            sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                                 &manager,
                                 &storage,
                                 &gshield,
@@ -2432,9 +2633,7 @@ fn main() -> wry::Result<()> {
                         ) && manager.reorder(from_id, to_id)
                         {
                             session_dirty = true;
-                            sync_toolbar(
-                                &toolbar,
-                                &gshield_popup,
+                            sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                                 &manager,
                                 &storage,
                                 &gshield,
@@ -2453,9 +2652,7 @@ fn main() -> wry::Result<()> {
                         if let Some(url) = value.get("url").and_then(Value::as_str) {
                             storage.remove_bookmark(url);
                             push_settings_data(&manager, &storage, &gshield, &settings_url);
-                            sync_toolbar(
-                                &toolbar,
-                                &gshield_popup,
+                            sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                                 &manager,
                                 &storage,
                                 &gshield,
@@ -2472,9 +2669,7 @@ fn main() -> wry::Result<()> {
                         {
                             push_gshield_state_to_tabs(&manager, &gshield);
                             push_settings_data(&manager, &storage, &gshield, &settings_url);
-                            sync_toolbar(
-                                &toolbar,
-                                &gshield_popup,
+                            sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                                 &manager,
                                 &storage,
                                 &gshield,
@@ -2620,9 +2815,7 @@ fn main() -> wry::Result<()> {
                     // incognito flag) so pushes that raced the bundle's
                     // execution are never lost.
                     Some("request_toolbar_state") => {
-                        sync_toolbar(
-                            &toolbar,
-                            &gshield_popup,
+                        sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                             &manager,
                             &storage,
                             &gshield,
@@ -2637,9 +2830,50 @@ fn main() -> wry::Result<()> {
                             );
                         }
                     }
+                    Some("request_sidebar_state") => {
+                        sync_toolbar(
+                            &toolbar,
+                            &gshield_popup,
+                            &sidebar,
+                            &manager,
+                            &storage,
+                            &gshield,
+                            &home_url,
+                            &settings_url,
+                        );
+                        if incognito {
+                            let _ = sidebar.evaluate_script(
+                                "window.__gbrowseSetIncognito && window.__gbrowseSetIncognito(true);",
+                            );
+                        }
+                    }
+                    Some("sidebar_hover") => {
+                        if let Some(hovered) = value.get("hovered").and_then(Value::as_bool)
+                            && hovered != sidebar_hovered
+                        {
+                            sidebar_hovered = hovered;
+                            if storage.vertical_tabs_enabled() && !is_fullscreen {
+                                let sz = window_logical();
+                                let width = if storage.vertical_tabs_auto_collapse()
+                                    && !sidebar_hovered
+                                {
+                                    SIDEBAR_WIDTH_RAIL
+                                } else {
+                                    SIDEBAR_WIDTH_FULL
+                                };
+                                let _ = sidebar
+                                    .set_bounds(sidebar_rect(width, sz.height, current_toolbar_height));
+                            }
+                        }
+                    }
                     Some("toolbar_height") => {
                         if let Some(h) = value.get("height").and_then(Value::as_f64) {
-                            current_toolbar_height = h.clamp(BASE_TOOLBAR_HEIGHT, 420.0);
+                            let min_height = if storage.vertical_tabs_enabled() {
+                                VERTICAL_TOOLBAR_HEIGHT
+                            } else {
+                                BASE_TOOLBAR_HEIGHT
+                            };
+                            current_toolbar_height = h.clamp(min_height, 420.0);
                             apply_layout(
                                 &toolbar,
                                 &manager,
@@ -2648,11 +2882,17 @@ fn main() -> wry::Result<()> {
                                 downloads_popup_open,
                                 permission_popup_open,
                                 site_menu_popup_open,
+                                &sidebar,
+                                storage.vertical_tabs_enabled(),
+                                storage.vertical_tabs_auto_collapse(),
+                                sidebar_hovered,
+                                is_fullscreen,
                             );
                             if suggestions_popup_open {
                                 let sz = window_logical();
                                 let _ = suggestions_popup.set_bounds(suggestions_popup_rect(
                                     sz.width,
+                                    sidebar_resting_width(&storage),
                                     current_toolbar_height,
                                     suggestions_popup_height,
                                 ));
@@ -2709,7 +2949,7 @@ fn main() -> wry::Result<()> {
                 );
                 if is_active {
                     hide_site_menu!();
-                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                    sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
                 if navigated {
                     refresh_permission_prompt!();
@@ -2745,7 +2985,7 @@ fn main() -> wry::Result<()> {
                 );
                 if is_active {
                     hide_site_menu!();
-                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                    sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
             }
 
@@ -2832,7 +3072,7 @@ fn main() -> wry::Result<()> {
                             let _ = island_popup.set_visible(false);
                         }
                     }
-                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                    sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
                     if !is_loading && is_settings_url(&url, &settings_url) {
                         push_settings_data(&manager, &storage, &gshield, &settings_url);
                     }
@@ -2887,7 +3127,7 @@ fn main() -> wry::Result<()> {
                         island_popup_open = false;
                         let _ = island_popup.set_visible(false);
                     }
-                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                    sync_toolbar(&toolbar, &gshield_popup, &sidebar, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
             }
 
@@ -3043,6 +3283,8 @@ fn main() -> wry::Result<()> {
                     );
                     hide_suggestions_popup!();
                     let _ = toolbar.set_visible(false);
+                    let _ = sidebar.set_visible(false);
+                    sidebar_hovered = false;
                     window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     let phys = window.inner_size();
                     if let Some(wv) = manager.active_tab().and_then(|t| t.webview.as_ref()) {
@@ -3067,12 +3309,30 @@ fn main() -> wry::Result<()> {
                     window.set_fullscreen(None);
                     let _ = toolbar.set_visible(true);
                     let sz = window_logical();
+                    let resting = sidebar_resting_width(&storage);
                     let _ = toolbar.set_bounds(toolbar_rect(sz.width, current_toolbar_height));
-                    manager.resize_active(sz.width, sz.height, current_toolbar_height);
+                    manager.resize_active(
+                        sz.width,
+                        sz.height,
+                        current_toolbar_height,
+                        resting,
+                    );
+                    if storage.vertical_tabs_enabled() {
+                        let width = sidebar_current_width(&storage, false);
+                        let _ = sidebar.set_bounds(sidebar_rect(
+                            width,
+                            sz.height,
+                            current_toolbar_height,
+                        ));
+                        let _ = sidebar.set_visible(true);
+                    }
                     tabs::bring_to_front(&toolbar);
+                    if storage.vertical_tabs_enabled() {
+                        tabs::bring_to_front(&sidebar);
+                    }
                     if permission_popup_open {
                         let _ = permission_popup
-                            .set_bounds(permission_popup_rect(sz.width, current_toolbar_height));
+                            .set_bounds(permission_popup_rect(resting, current_toolbar_height));
                         tabs::bring_to_front(&permission_popup);
                     }
                     if site_menu_popup_open {
@@ -3207,9 +3467,7 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::GShieldChanged) => {
                 push_gshield_state_to_tabs(&manager, &gshield);
                 push_settings_data(&manager, &storage, &gshield, &settings_url);
-                sync_toolbar(
-                    &toolbar,
-                    &gshield_popup,
+                sync_toolbar(&toolbar, &gshield_popup, &sidebar,
                     &manager,
                     &storage,
                     &gshield,

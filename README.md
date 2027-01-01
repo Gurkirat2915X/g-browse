@@ -55,8 +55,9 @@ Download the latest release from the [Releases page](https://github.com/Gurkirat
 - **Built-in Updater** — checks GitHub Releases at most once every 24 hours on startup (with an on-demand check in Settings), verifies SHA-256 checksums, swaps the binary safely, and restarts automatically.
 - **SPA-aware address bar** — stays in sync across client-side `pushState`, `replaceState`, `popstate`, `hashchange`, and Navigation API navigations (including YouTube).
 - **Smart address bar suggestions** — a floating overlay rendered above the webpage (content never shifts), with ranked local matches across bookmarks and history (host/prefix, fuzzy, multi-word, visit/recency scoring, URL merging), highlighted title/URL, visit/bookmark metadata, keyboard/hover sync, Delete to remove history entries, a final Google Search row, and opt-in Google autocomplete in Settings → Privacy (off by default, disabled in Incognito).
-- **Artwork-themed media player** — the Dynamic Island popup and toolbar pill derive a live accent color from the album art, with six spaced, small waveform lines.
+- **Artwork-themed media player** — the Dynamic Island popup and toolbar pill derive a live accent color from the album art, with six compact, smoothly damped waveform lines.
 - **Seamless active tab** — the selected tab blends continuously into the toolbar below without a divider line.
+- **Vertical tabs sidebar** — optional left-hand tab sidebar in Settings → Appearance (off by default, applies to Incognito too). The page resizes beside it, the top tab strip is removed so the search/nav row moves up to the top of the window, and window controls move into that row. “Collapse until hovered” shows only site icons in a 52px rail and expands on hover over the page without shifting content.
 
 ---
 

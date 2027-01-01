@@ -129,6 +129,8 @@ export interface SettingsData {
   gshield_rules: number;
   downloads_dir: string;
   search_suggestions?: boolean;
+  vertical_tabs?: boolean;
+  vertical_tabs_auto_collapse?: boolean;
 }
 
 export interface GShieldFeatureToggles {
@@ -258,10 +260,14 @@ export type OutboundMessage =
   | { type: "remove_permission"; origin: string; kind: string }
   | { type: "clear_permissions" }
   | { type: "set_search_suggestions"; enabled: boolean }
+  | { type: "set_vertical_tabs"; enabled: boolean }
+  | { type: "set_vertical_tabs_auto_collapse"; enabled: boolean }
+  | { type: "sidebar_hover"; hovered: boolean }
   | { type: "permission_decision"; id: number; decision: "allow" | "block" | "dismiss" }
   | { type: "request_permission_prompt" }
   | { type: "request_settings_data" }
   | { type: "request_toolbar_state" }
+  | { type: "request_sidebar_state" }
   | { type: "check_updates" }
   | { type: "restart_to_update" }
   | { type: "toggle_gshield_global" }
@@ -316,6 +322,7 @@ declare global {
     __gbrowseSetBookmarked?: (bookmarked: boolean) => void;
     __gbrowseSetNavState?: (canGoBack: boolean, canGoForward: boolean) => void;
     __gbrowseSetIncognito?: (incognito: boolean) => void;
+    __gbrowseSetVerticalTabs?: (enabled: boolean) => void;
     __gbrowseInitialIncognito?: boolean;
     __gbrowseSetSettingsData?: (data: SettingsData) => void;
     __gbrowseSetPermissionPrompt?: (data: PermissionPromptData | null) => void;
