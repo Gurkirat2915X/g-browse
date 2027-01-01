@@ -73,6 +73,13 @@ pub enum UserEvent {
         tab_id: u64,
         url: String,
     },
+    /// Page-reported SPA URL change (pushState/replaceState/popstate/hashchange).
+    /// `reported` is untrusted content: it is only used after validating it
+    /// against the WebView's own document URL (same-origin).
+    TabUrlSync {
+        tab_id: u64,
+        reported: String,
+    },
     TabTitleChanged {
         tab_id: u64,
         title: String,
@@ -101,6 +108,7 @@ pub enum UserEvent {
         tab_id: u64,
     },
     GShieldChanged,
+    GShieldStateFlush,
     GShieldNavigate {
         tab_id: u64,
         url: String,
@@ -177,6 +185,124 @@ fn normalize_url(input: &str, home_file_url: &str, settings_file_url: &str) -> S
         .collect();
 
     format!("https://www.google.com/search?q={query}")
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Returns the normalized `(scheme, host, port)` origin of an http(s) URL.
+fn url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Strip any userinfo so `https://trusted.com@evil.com` is not mistaken
+    // for the trusted host.
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(p) if !p.is_empty() => p.parse().ok()?,
+            None if after.is_empty() => default_port,
+            _ => return None,
+        };
+        (host.to_ascii_lowercase(), port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        let port = if port.is_empty() {
+            default_port
+        } else {
+            port.parse().ok()?
+        };
+        (host.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    matches!((url_origin(a), url_origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Resolves the URL for a page-triggered SPA history update. The page-supplied
+/// URL is untrusted (a malicious page can post arbitrary IPC messages): prefer
+/// the document URL reported by the WebView engine, and only fall back to the
+/// page-supplied URL when it is same-origin with the engine's current URL —
+/// which is exactly what `history.pushState` itself permits.
+fn trusted_spa_url(engine_url: &str, current_url: &str, reported: &str) -> Option<String> {
+    if is_http_url(engine_url) {
+        if engine_url != current_url {
+            return Some(engine_url.to_string());
+        }
+        if is_http_url(reported) && reported != current_url && same_origin(reported, engine_url) {
+            return Some(reported.to_string());
+        }
+        return None;
+    }
+    if is_http_url(reported) && reported != current_url && same_origin(reported, current_url) {
+        return Some(reported.to_string());
+    }
+    None
+}
+
+/// Applies a browser-verified URL change to a tab: updates URL/nav state,
+/// blocked-counter scope, session and history. Returns true when the tab is
+/// the active one (caller then syncs the toolbar).
+fn apply_tab_url(
+    manager: &mut TabManager,
+    storage: &mut Storage,
+    tab_id: u64,
+    url: String,
+    incognito: bool,
+    last_session_save: &mut Instant,
+    session_dirty: &mut bool,
+) -> bool {
+    let Some(idx) = manager.find_index_by_id(tab_id) else {
+        return false;
+    };
+    let is_active = idx == manager.active_index;
+    let title = if let Some(tab) = manager.tabs.get_mut(idx) {
+        let same_host = gshield::extract_host(&tab.url) == gshield::extract_host(&url);
+        tab.url = url.clone();
+        if !same_host {
+            tab.blocked_count = 0;
+        }
+        if let Ok(mut u) = tab.shared_url.lock() {
+            *u = url.clone();
+        }
+        if let Some(wv) = &tab.webview {
+            let (back, fwd) = tabs::query_nav_state(wv);
+            tab.can_go_back = back;
+            tab.can_go_forward = fwd;
+        }
+        tab.title.clone()
+    } else {
+        String::new()
+    };
+    if !incognito {
+        storage.record_visit(&url, &title);
+        *session_dirty = true;
+        if last_session_save.elapsed() >= Duration::from_secs(2) {
+            storage.save_session(&manager.saved_tabs(), manager.active_index);
+            *session_dirty = false;
+            *last_session_save = Instant::now();
+        }
+    }
+    is_active
 }
 
 fn toolbar_rect(width: f64, toolbar_height: f64) -> Rect {
@@ -359,8 +485,12 @@ fn main() -> wry::Result<()> {
     updater::check_and_stage_update_async(proxy.clone(), false);
     whats_new::refresh_async(proxy.clone(), !incognito);
 
-    let window_icon =
-        Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok();
+    let icon_bytes: &[u8] = if incognito {
+        include_bytes!("../assets/icon-incognito-64.rgba")
+    } else {
+        include_bytes!("../assets/icon-64.rgba")
+    };
+    let window_icon = Icon::from_rgba(icon_bytes.to_vec(), 64, 64).ok();
 
     let window = WindowBuilder::new()
         .with_title(if incognito {
@@ -559,7 +689,7 @@ fn main() -> wry::Result<()> {
     let mut last_session_save = Instant::now();
     let mut last_gshield_ui = Instant::now() - Duration::from_secs(1);
     let mut last_gshield_state_push = Instant::now() - Duration::from_secs(1);
-    let mut pending_gshield_state_push = false;
+    let mut gshield_flush_scheduled = false;
 
     // Restore tabs lazily in normal mode; start fresh in Incognito.
     let mut manager = TabManager::new();
@@ -1539,39 +1669,49 @@ fn main() -> wry::Result<()> {
                 if picker_active == Some(tab_id) {
                     picker_active = None;
                 }
-                if let Some(idx) = manager.find_index_by_id(tab_id) {
-                    let is_active = idx == manager.active_index;
-                    let title = if let Some(tab) = manager.tabs.get_mut(idx) {
-                        let same_host = gshield::extract_host(&tab.url)
-                            == gshield::extract_host(&url);
-                        tab.url = url.clone();
-                        if !same_host {
-                            tab.blocked_count = 0;
-                        }
-                        if let Ok(mut u) = tab.shared_url.lock() {
-                            *u = url.clone();
-                        }
-                        if let Some(wv) = &tab.webview {
-                            let (back, fwd) = tabs::query_nav_state(wv);
-                            tab.can_go_back = back;
-                            tab.can_go_forward = fwd;
-                        }
-                        tab.title.clone()
-                    } else {
-                        String::new()
-                    };
-                    if !incognito {
-                        storage.record_visit(&url, &title);
-                        session_dirty = true;
-                        if last_session_save.elapsed() >= Duration::from_secs(2) {
-                            storage.save_session(&manager.saved_tabs(), manager.active_index);
-                            session_dirty = false;
-                            last_session_save = Instant::now();
-                        }
-                    }
-                    if is_active {
-                        sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
-                    }
+                let is_active = apply_tab_url(
+                    &mut manager,
+                    &mut storage,
+                    tab_id,
+                    url,
+                    incognito,
+                    &mut last_session_save,
+                    &mut session_dirty,
+                );
+                if is_active {
+                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                }
+            }
+
+            Event::UserEvent(UserEvent::TabUrlSync { tab_id, reported }) => {
+                let trusted = manager
+                    .find_index_by_id(tab_id)
+                    .and_then(|idx| manager.tabs.get(idx))
+                    .and_then(|tab| {
+                        let engine_url = tab
+                            .webview
+                            .as_ref()
+                            .and_then(|wv| wv.url().ok())
+                            .unwrap_or_default();
+                        trusted_spa_url(&engine_url, &tab.url, &reported)
+                    });
+                let Some(url) = trusted else {
+                    return;
+                };
+                if picker_active == Some(tab_id) {
+                    picker_active = None;
+                }
+                let is_active = apply_tab_url(
+                    &mut manager,
+                    &mut storage,
+                    tab_id,
+                    url,
+                    incognito,
+                    &mut last_session_save,
+                    &mut session_dirty,
+                );
+                if is_active {
+                    sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
                 }
             }
 
@@ -1922,15 +2062,31 @@ fn main() -> wry::Result<()> {
                         if last_gshield_state_push.elapsed() >= Duration::from_millis(500) {
                             last_gshield_state_push = Instant::now();
                             push_gshield_state(&manager, &gshield, &settings_url);
-                            pending_gshield_state_push = false;
-                        } else {
-                            // Coalesce bursts; wake the loop for a trailing push.
-                            pending_gshield_state_push = true;
-                            *control_flow = ControlFlow::WaitUntil(
-                                last_gshield_state_push + Duration::from_millis(500),
-                            );
+                        } else if !gshield_flush_scheduled {
+                            // Coalesce bursts with a trailing flush. A timer
+                            // thread (instead of ControlFlow::WaitUntil) can't
+                            // be starved by unrelated events arriving first.
+                            gshield_flush_scheduled = true;
+                            let delay = Duration::from_millis(500)
+                                .saturating_sub(last_gshield_state_push.elapsed());
+                            let flush_proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(delay);
+                                let _ = flush_proxy.send_event(UserEvent::GShieldStateFlush);
+                            });
                         }
                     }
+                }
+            }
+
+            Event::UserEvent(UserEvent::GShieldStateFlush) => {
+                gshield_flush_scheduled = false;
+                let settings_open = manager.tabs.iter().any(|t| {
+                    is_settings_url(&t.url, &settings_url) && t.webview.is_some()
+                });
+                if settings_open {
+                    last_gshield_state_push = Instant::now();
+                    push_gshield_state(&manager, &gshield, &settings_url);
                 }
             }
 
@@ -2073,28 +2229,113 @@ fn main() -> wry::Result<()> {
 
             _ => {}
         }
-
-        // Trailing throttled G-Shield state push (blocked-log updates).
-        if pending_gshield_state_push
-            && last_gshield_state_push.elapsed() >= Duration::from_millis(500)
-        {
-            pending_gshield_state_push = false;
-            if manager.tabs.iter().any(|t| {
-                is_settings_url(&t.url, &settings_url) && t.webview.is_some()
-            }) {
-                last_gshield_state_push = Instant::now();
-                push_gshield_state(&manager, &gshield, &settings_url);
-            }
-        }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_url;
+    use super::{normalize_url, same_origin, trusted_spa_url, url_origin};
 
     const HOME: &str = "file:///C:/home.html";
     const SETTINGS: &str = "file:///C:/settings.html";
+
+    #[test]
+    fn url_origin_normalizes_and_rejects_non_http() {
+        assert_eq!(
+            url_origin("HTTPS://Example.COM:443/path?q=1"),
+            Some(("https".into(), "example.com".into(), 443))
+        );
+        assert_eq!(
+            url_origin("http://example.com"),
+            Some(("http".into(), "example.com".into(), 80))
+        );
+        assert_eq!(
+            url_origin("http://user:pw@example.com:8080/x"),
+            Some(("http".into(), "example.com".into(), 8080))
+        );
+        assert_eq!(url_origin("file:///C:/home.html"), None);
+        assert_eq!(url_origin("about:blank"), None);
+        assert_eq!(
+            url_origin("https://[::1]:8443/x"),
+            Some(("https".into(), "::1".into(), 8443))
+        );
+    }
+
+    #[test]
+    fn same_origin_checks_scheme_host_and_port() {
+        assert!(same_origin("https://site.com/a", "https://site.com:443/b"));
+        assert!(!same_origin("https://site.com/a", "http://site.com/a"));
+        assert!(!same_origin(
+            "https://site.com/a",
+            "https://site.com.evil.com/a"
+        ));
+        assert!(!same_origin(
+            "https://site.com/a",
+            "https://site.com:8443/a"
+        ));
+        assert!(!same_origin(
+            "https://site.com/a",
+            "https://site.com@evil.com/a"
+        ));
+    }
+
+    #[test]
+    fn trusted_spa_url_blocks_cross_origin_spoof() {
+        // Page content can post `url_change` IPC freely, but a forged URL on
+        // another origin must never reach the address bar/history.
+        assert_eq!(
+            trusted_spa_url(
+                "https://evil.com/page",
+                "https://evil.com/page",
+                "https://bank.example/login"
+            ),
+            None
+        );
+        assert_eq!(
+            trusted_spa_url(
+                "https://evil.com/page",
+                "https://evil.com/page",
+                "https://evil.com.evil2.com/x"
+            ),
+            None
+        );
+        // Same-origin SPA path changes are legitimate (pushState semantics).
+        assert_eq!(
+            trusted_spa_url(
+                "https://site.com/a",
+                "https://site.com/a",
+                "https://site.com/b?x=1"
+            ),
+            Some("https://site.com/b?x=1".to_string())
+        );
+        // The WebView's own document URL wins when it has already moved.
+        assert_eq!(
+            trusted_spa_url(
+                "https://site.com/b",
+                "https://site.com/a",
+                "https://evil.com/x"
+            ),
+            Some("https://site.com/b".to_string())
+        );
+        // No-op when nothing changed.
+        assert_eq!(
+            trusted_spa_url(
+                "https://site.com/a",
+                "https://site.com/a",
+                "https://site.com/a"
+            ),
+            None
+        );
+        // Non-http engine URLs cannot legitimize an http(s) page report.
+        assert_eq!(
+            trusted_spa_url(
+                "file:///C:/home.html",
+                "file:///C:/home.html",
+                "https://evil.com/"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn normalize_url_routes_sentinels() {

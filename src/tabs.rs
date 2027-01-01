@@ -847,12 +847,18 @@ impl TabManager {
                             }
                         }
                         Some("url_change") => {
+                            // Never trust the page-supplied URL: it is only a
+                            // notification that the page changed history
+                            // state. The host re-reads the real document URL
+                            // from the WebView and only accepts same-origin
+                            // fallbacks (see `trusted_spa_url` in main.rs).
                             if let Some(url) = val.get("url").and_then(Value::as_str)
+                                && url.len() <= 4096
                                 && (url.starts_with("http://") || url.starts_with("https://"))
                             {
-                                let _ = ipc_proxy.send_event(UserEvent::TabUrlChanged {
+                                let _ = ipc_proxy.send_event(UserEvent::TabUrlSync {
                                     tab_id,
-                                    url: url.to_string(),
+                                    reported: url.to_string(),
                                 });
                             }
                         }

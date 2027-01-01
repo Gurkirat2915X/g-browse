@@ -23,6 +23,8 @@ export interface ToolbarBridge {
   urlInput: Accessor<HTMLInputElement | undefined>;
   setUrlInput: (el: HTMLInputElement) => void;
   setFindInput: (el: HTMLInputElement) => void;
+  markUrlDirty: () => void;
+  markUrlClean: () => void;
   isLoading: Accessor<boolean>;
   isBookmarked: Accessor<boolean>;
   incognito: Accessor<boolean>;
@@ -146,6 +148,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
   });
 
   const handleUrlInput = (value: string) => {
+    bridge.markUrlDirty();
     bridge.setUrl(value);
     clearTimeout(suggestTimer);
     const trimmed = value.trim();
@@ -160,6 +163,7 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
 
   const navigateTo = (target: string) => {
     clearTimeout(suggestTimer);
+    bridge.markUrlClean();
     bridge.closeSuggestions();
     postIpc({ type: "navigate", url: target });
     bridge.urlInput()?.blur();
@@ -230,8 +234,14 @@ export function ToolbarApp(props: { bridge: ToolbarBridge }) {
         onUrlInput={handleUrlInput}
         onUrlSubmit={handleUrlSubmit}
         onUrlKeyDown={handleUrlKeyDown}
-        onUrlFocus={() => bridge.urlInput()?.select()}
-        onUrlBlur={() => setTimeout(bridge.closeSuggestions, 140)}
+        onUrlFocus={() => {
+          bridge.markUrlClean();
+          bridge.urlInput()?.select();
+        }}
+        onUrlBlur={() => {
+          bridge.markUrlClean();
+          setTimeout(bridge.closeSuggestions, 140);
+        }}
         onBack={() => postIpc({ type: "back" })}
         onForward={() => postIpc({ type: "forward" })}
         onReloadOrStop={() => postIpc({ type: bridge.isLoading() ? "stop" : "reload" })}

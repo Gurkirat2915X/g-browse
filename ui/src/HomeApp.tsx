@@ -40,9 +40,14 @@ export function HomeApp() {
     if (value.startsWith("http://") || value.startsWith("https://")) {
       e.preventDefault();
       window.location.href = value;
-    } else if (!value.includes(" ") && (value.includes(".") || value.startsWith("localhost"))) {
+    } else if (
+      !value.includes(" ") &&
+      (value.includes(".") || value.startsWith("localhost") || value.startsWith("127.0.0.1"))
+    ) {
       e.preventDefault();
-      window.location.href = `https://${value}`;
+      const scheme =
+        value.startsWith("localhost") || value.startsWith("127.0.0.1") ? "http" : "https";
+      window.location.href = `${scheme}://${value}`;
     }
   };
 

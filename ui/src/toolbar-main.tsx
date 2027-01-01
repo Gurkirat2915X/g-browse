@@ -78,6 +78,17 @@ const [activeDownloads, setActiveDownloads] = createSignal(0);
 
 let urlInputEl: HTMLInputElement | undefined;
 let findInputEl: HTMLInputElement | undefined;
+// True only while the user has edited the URL field without submitting or
+// leaving it. Host-pushed URL updates must not clobber what the user is
+// typing, but a merely-focused (unedited) field still follows navigations.
+let urlDirty = false;
+
+const markUrlDirty = () => {
+  urlDirty = true;
+};
+const markUrlClean = () => {
+  urlDirty = false;
+};
 
 // Rust re-serializes the full tab list on every push, so reconcile into
 // stable per-tab records keyed by id: create missing records, update existing
@@ -100,6 +111,7 @@ const openFind = () => {
 };
 
 const focusUrl = () => {
+  urlDirty = false;
   urlInputEl?.focus();
   urlInputEl?.select();
 };
@@ -132,6 +144,8 @@ const bridge: ToolbarBridge = {
   setFindInput: (el) => {
     findInputEl = el;
   },
+  markUrlDirty,
+  markUrlClean,
   urlInput: () => urlInputEl,
   closeSuggestions,
   openFind,
@@ -139,6 +153,10 @@ const bridge: ToolbarBridge = {
 };
 
 window.__gbrowseSetTabs = (payload) => {
+  if (payload.active_id !== activeId()) {
+    // Tab switched: the new tab's URL should replace any stale edit.
+    urlDirty = false;
+  }
   const ordered: TabRecord[] = [];
   for (const tab of payload.tabs) {
     let record = tabRecords.get(tab.id);
@@ -159,10 +177,20 @@ window.__gbrowseSetTabs = (payload) => {
 };
 
 window.__gbrowseSetUrl = (nextUrl) => {
-  if (document.activeElement !== urlInputEl) {
+  // Only suppress host URL updates while the user is actively editing the
+  // field. A focused-but-unedited field (e.g. right after opening a new tab)
+  // must still show navigations — including site-initiated ones — immediately.
+  const editing =
+    urlDirty && document.activeElement === urlInputEl && document.hasFocus();
+  if (!editing) {
+    urlDirty = false;
     setUrl(nextUrl);
   }
 };
+
+window.addEventListener("blur", () => {
+  urlDirty = false;
+});
 
 window.__gbrowseSetLoading = (loading) => {
   setIsLoading(Boolean(loading));
