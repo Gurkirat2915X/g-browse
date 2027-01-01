@@ -158,15 +158,15 @@ fn normalize_url(input: &str, home_file_url: &str, settings_file_url: &str) -> S
         return settings_file_url.to_string();
     }
 
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
     {
         return trimmed.to_string();
     }
 
     // Local dev servers live on plain HTTP; everything else defaults to HTTPS.
-    if !trimmed.contains(' ') && trimmed.starts_with("localhost") {
+    if !trimmed.contains(' ') && (lower.starts_with("localhost") || lower.starts_with("127.0.0.1"))
+    {
         return format!("http://{trimmed}");
     }
     if !trimmed.contains(' ') && trimmed.contains('.') {
@@ -328,9 +328,16 @@ fn sync_toolbar(
     home_file_url: &str,
     settings_file_url: &str,
 ) {
+    // Batch every toolbar update into a single evaluate_script call: each
+    // ExecuteScript round-trip to the toolbar WebView2 is a synchronous COM
+    // call on the UI thread, and sync_toolbar fires on many navigation events.
+    let mut script = String::new();
     if let Ok(payload) = serde_json::to_string(&manager.tabs_json()) {
-        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetTabs({payload});"));
+        script.push_str(&format!(
+            "window.__gbrowseSetTabs && window.__gbrowseSetTabs({payload});\n"
+        ));
     }
+    let mut popup_script: Option<String> = None;
     if let Some(active) = manager.active_tab() {
         let on_home = is_home_url(&active.url, home_file_url);
         let on_settings = is_settings_url(&active.url, settings_file_url);
@@ -342,23 +349,31 @@ fn sync_toolbar(
             active.url.as_str()
         };
         if let Ok(url) = serde_json::to_string(display_url) {
-            let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetUrl({url});"));
+            script.push_str(&format!(
+                "window.__gbrowseSetUrl && window.__gbrowseSetUrl({url});\n"
+            ));
         }
         let loading = if active.is_loading { "true" } else { "false" };
-        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetLoading({loading});"));
+        script.push_str(&format!(
+            "window.__gbrowseSetLoading && window.__gbrowseSetLoading({loading});\n"
+        ));
         let bookmarked = if storage.is_bookmarked(&active.url) {
             "true"
         } else {
             "false"
         };
-        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetBookmarked({bookmarked});"));
+        script.push_str(&format!(
+            "window.__gbrowseSetBookmarked && window.__gbrowseSetBookmarked({bookmarked});\n"
+        ));
         let back = if active.can_go_back { "true" } else { "false" };
         let fwd = if active.can_go_forward {
             "true"
         } else {
             "false"
         };
-        let _ = toolbar.evaluate_script(&format!("window.__gbrowseSetNavState({back}, {fwd});"));
+        script.push_str(&format!(
+            "window.__gbrowseSetNavState && window.__gbrowseSetNavState({back}, {fwd});\n"
+        ));
         let shield_enabled = if on_home || on_settings || gshield.is_site_enabled(&active.url) {
             "true"
         } else {
@@ -374,11 +389,17 @@ fn sync_toolbar(
         };
         let host_json = serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".to_string());
         let rules_count = gshield.rules_count();
-        let script = format!(
-            "window.__gshieldUpdate({shield_enabled}, {blocked}, {host_json}, {rules_count});"
+        let update = format!(
+            "window.__gshieldUpdate && window.__gshieldUpdate({shield_enabled}, {blocked}, {host_json}, {rules_count});"
         );
+        script.push_str(&update);
+        popup_script = Some(update);
+    }
+    if !script.is_empty() {
         let _ = toolbar.evaluate_script(&script);
-        let _ = gshield_popup.evaluate_script(&script);
+    }
+    if let Some(update) = popup_script {
+        let _ = gshield_popup.evaluate_script(&update);
     }
 }
 
@@ -1751,9 +1772,15 @@ fn main() -> wry::Result<()> {
                         if title.trim().is_empty() {
                             window.set_title("G-browse");
                         } else {
-                            window.set_title(&format!("{title} — G-browse"));
+                            window.set_title(&format!("{title} - G-browse"));
                         }
-                        sync_toolbar(&toolbar, &gshield_popup, &manager, &storage, &gshield, &home_url, &settings_url);
+                    }
+                    // Lightweight tab-strip title update instead of a full
+                    // toolbar sync — pages can change document.title often.
+                    if let Ok(title_json) = serde_json::to_string(&title) {
+                        let _ = toolbar.evaluate_script(&format!(
+                            "window.__gbrowseSetTabTitle && window.__gbrowseSetTabTitle({tab_id}, {title_json});"
+                        ));
                     }
                 }
             }
@@ -2360,6 +2387,18 @@ mod tests {
         assert_eq!(
             normalize_url("file:///C:/doc.html", HOME, SETTINGS),
             "file:///C:/doc.html"
+        );
+        assert_eq!(
+            normalize_url("HTTPS://Example.com/Path", HOME, SETTINGS),
+            "HTTPS://Example.com/Path"
+        );
+        assert_eq!(
+            normalize_url("LocalHost:3000/x", HOME, SETTINGS),
+            "http://LocalHost:3000/x"
+        );
+        assert_eq!(
+            normalize_url("127.0.0.1:8080", HOME, SETTINGS),
+            "http://127.0.0.1:8080"
         );
     }
 

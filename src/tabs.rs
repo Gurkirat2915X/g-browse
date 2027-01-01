@@ -1,5 +1,8 @@
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tao::window::Window;
@@ -25,21 +28,27 @@ pub fn debug_port_builder<'a>(builder: WebViewBuilder<'a>, env_var: &str) -> Web
 
 /// Injected into content pages so shortcuts, click-away popup closing,
 /// media metadata reporting, and hover link preview all work seamlessly.
-const SHORTCUT_SCRIPT: &str = r#"
+const SHORTCUT_SCRIPT_TEMPLATE: &str = r#"
 (() => {
   if (window.__gbrowseShortcutsInstalled) return;
   window.__gbrowseShortcutsInstalled = true;
 
-  const send = (cmd) => {
-    try {
-      window.ipc.postMessage(JSON.stringify({ type: "shortcut", cmd }));
-    } catch (_) {}
+  // Per-tab secret shared only with the Rust IPC handler. The host object and
+  // JSON.stringify are captured before any page script runs so page content
+  // cannot observe the token or hijack outgoing messages.
+  const IPC_TOKEN = "__GBROWSE_IPC_TOKEN__";
+  const __ipc = (window.ipc && window.ipc.postMessage)
+    ? window.ipc.postMessage.bind(window.ipc)
+    : null;
+  const __stringify = JSON.stringify;
+  const sendMsg = (msg) => {
+    try { if (__ipc) __ipc(__stringify(msg)); } catch (_) {}
   };
 
+  const send = (cmd) => sendMsg({ type: "shortcut", cmd, token: IPC_TOKEN });
+
   window.addEventListener("pointerdown", () => {
-    try {
-      window.ipc.postMessage(JSON.stringify({ type: "page_click" }));
-    } catch (_) {}
+    sendMsg({ type: "page_click", token: IPC_TOKEN });
   }, { capture: true, passive: true });
 
   window.addEventListener("keydown", (e) => {
@@ -186,7 +195,7 @@ const SHORTCUT_SCRIPT: &str = r#"
       const next = location.href;
       if (next && next !== lastHref) {
         lastHref = next;
-        window.ipc.postMessage(JSON.stringify({ type: "url_change", url: next }));
+        sendMsg({ type: "url_change", url: next, token: IPC_TOKEN });
       }
     } catch (_) {}
   };
@@ -295,12 +304,13 @@ const SHORTCUT_SCRIPT: &str = r#"
       const key = title + "|" + artist + "|" + artwork;
       if (key === lastMetaKey) return;
       lastMetaKey = key;
-      window.ipc.postMessage(JSON.stringify({
+      sendMsg({
         type: "media_meta",
         title,
         artist,
         artwork,
-      }));
+        token: IPC_TOKEN,
+      });
     } catch (_) {}
   };
 
@@ -308,8 +318,38 @@ const SHORTCUT_SCRIPT: &str = r#"
 })();
 "#;
 
+fn shortcut_script(token: &str) -> String {
+    SHORTCUT_SCRIPT_TEMPLATE.replace("__GBROWSE_IPC_TOKEN__", token)
+}
+
+static IPC_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generates an unguessable per-tab token used to authenticate IPC messages
+/// coming from our document-start scripts (web content shares the page realm
+/// and could otherwise call `window.ipc.postMessage` directly).
+fn new_ipc_token() -> String {
+    let counter = IPC_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let random = RandomState::new();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h1 = random.build_hasher();
+    h1.write_u64(counter);
+    h1.write_u128(nanos);
+    let a = h1.finish();
+    let mut h2 = random.build_hasher();
+    h2.write_u64(a);
+    h2.write_u64(counter);
+    let b = h2.finish();
+    format!("{a:016x}{b:016x}")
+}
+
 pub struct Tab {
     pub id: u64,
+    /// Per-tab secret embedded in the injected document-start scripts and
+    /// required on content-originated IPC messages.
+    pub ipc_token: String,
     pub url: String,
     pub title: String,
     pub is_loading: bool,
@@ -680,6 +720,7 @@ impl TabManager {
         let shared_url = Arc::new(Mutex::new(url.clone()));
         self.tabs.push(Tab {
             id,
+            ipc_token: new_ipc_token(),
             url,
             title,
             is_loading: false,
@@ -767,6 +808,8 @@ impl TabManager {
         }
 
         let tab_id = tab.id;
+        let ipc_token = tab.ipc_token.clone();
+        let ipc_handler_token = ipc_token.clone();
         let initial_url = tab.url.clone();
 
         let nav_proxy = proxy.clone();
@@ -792,7 +835,15 @@ impl TabManager {
             && normalized_initial.ends_with("/g-browse/settings.html"))
             || initial_url.eq_ignore_ascii_case(crate::storage::SETTINGS_SENTINEL);
         let builder = if is_embedded_settings {
-            builder.with_html(include_str!("../ui/dist/settings.html"))
+            // Settings opened inside an Incognito window starts directly in the
+            // incognito theme (the bundle reads this init-script flag on boot).
+            if incognito {
+                builder
+                    .with_html(include_str!("../ui/dist/settings.html"))
+                    .with_initialization_script("window.__gbrowseInitialIncognito = true;")
+            } else {
+                builder.with_html(include_str!("../ui/dist/settings.html"))
+            }
         } else {
             builder.with_url(&initial_url)
         };
@@ -802,7 +853,7 @@ impl TabManager {
         let builder = debug_port_builder(builder, "GBROWSE_REMOTE_DEBUGGING_PORT");
         let builder = builder
             .with_bounds(bounds)
-            .with_initialization_script(SHORTCUT_SCRIPT);
+            .with_initialization_script(shortcut_script(&ipc_token));
         // Document-start G-Shield script (bootstrap + built-in shield) must be
         // registered through the builder so it is active for the FIRST page.
         #[cfg(target_os = "windows")]
@@ -810,13 +861,36 @@ impl TabManager {
             init_enabled,
             init_features.cosmetic,
             init_features.scriptlets,
+            &ipc_token,
         ));
         let _ = &init_features;
         let webview = builder
             .with_ipc_handler(move |req| {
                 // Only forward whitelisted shortcut, click-away, & media metadata messages.
                 if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
-                    match val.get("type").and_then(Value::as_str) {
+                    let kind = val.get("type").and_then(Value::as_str);
+                    // Messages generated by our injected content scripts must
+                    // carry the per-tab token. Page scripts share the JS realm
+                    // and cannot read it (it lives only in the injected
+                    // closures), so a malicious page cannot forge shortcuts
+                    // (close all tabs, open incognito windows, etc.).
+                    // `gshield_picker_pick` is injected at runtime after page
+                    // scripts, so it relies on the picker_active guard instead.
+                    let content_script_msg = matches!(
+                        kind,
+                        Some("page_click")
+                            | Some("gshield_cosmetic_ready")
+                            | Some("gshield_generic_classes")
+                            | Some("url_change")
+                            | Some("shortcut")
+                            | Some("media_meta")
+                    );
+                    let token_ok = val.get("token").and_then(Value::as_str)
+                        == Some(ipc_handler_token.as_str());
+                    if content_script_msg && !token_ok {
+                        return;
+                    }
+                    match kind {
                         Some("page_click") => {
                             let _ = ipc_proxy.send_event(UserEvent::ClosePopups);
                         }
@@ -952,7 +1026,11 @@ impl TabManager {
                 });
             })
             .with_new_window_req_handler(move |url, _features| {
-                let _ = new_tab_proxy.send_event(UserEvent::OpenInNewTab(url));
+                // Only web URLs may be opened from page content; never let a
+                // page spawn tabs for file:// or custom schemes.
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    let _ = new_tab_proxy.send_event(UserEvent::OpenInNewTab(url));
+                }
                 wry::NewWindowResponse::Deny
             })
             .build_as_child(window)?;
@@ -1079,6 +1157,11 @@ impl TabManager {
         if self.closed_tabs.len() > 20 {
             self.closed_tabs.remove(0);
         }
+        // Keep active_index pointing at the same tab: closing a tab to the
+        // left shifts every later tab down by one.
+        if index < self.active_index {
+            self.active_index -= 1;
+        }
         if self.active_index >= self.tabs.len() && !self.tabs.is_empty() {
             self.active_index = self.tabs.len() - 1;
         }
@@ -1117,5 +1200,57 @@ impl TabManager {
             "active_id": active_id,
             "tabs": list,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_tab_left_of_active_keeps_active_tab() {
+        let mut manager = TabManager::new();
+        let a = manager.add_lazy_tab("https://a.test/".to_string(), "A".into());
+        let b = manager.add_lazy_tab("https://b.test/".to_string(), "B".into());
+        let c = manager.add_lazy_tab("https://c.test/".to_string(), "C".into());
+        let d = manager.add_lazy_tab("https://d.test/".to_string(), "D".into());
+        assert_eq!((a, b, c, d), (1, 2, 3, 4));
+
+        // Tabs: [A, B, C, D], active = C (index 2). Close A (index 0).
+        manager.active_index = 2;
+        manager.close_at(0);
+        assert_eq!(manager.active_index, 1);
+        assert_eq!(manager.active_tab().map(|t| t.id), Some(c));
+
+        // Closing the tab to the right of the active tab keeps it active.
+        manager.active_index = 0; // B
+        manager.close_at(2); // D
+        assert_eq!(manager.active_index, 0);
+        assert_eq!(manager.active_tab().map(|t| t.id), Some(b));
+
+        // Closing the active last tab selects the previous tab.
+        manager.active_index = 1; // C
+        manager.close_at(1);
+        assert_eq!(manager.active_index, 0);
+        assert_eq!(manager.active_tab().map(|t| t.id), Some(b));
+
+        // Closing the only tab leaves an empty, valid state.
+        manager.close_at(0);
+        assert_eq!(manager.active_index, 0);
+        assert!(manager.active_tab().is_none());
+    }
+
+    #[test]
+    fn shortcut_script_embeds_per_tab_token() {
+        let js = shortcut_script("0123456789abcdef");
+        assert!(js.contains("const IPC_TOKEN = \"0123456789abcdef\";"));
+        assert!(!js.contains("__GBROWSE_IPC_TOKEN__"));
+        assert!(js.contains("token: IPC_TOKEN"));
+        // Token capture must happen before page scripts could patch IPC.
+        assert!(js.contains("window.ipc.postMessage.bind(window.ipc)"));
+        let a = new_ipc_token();
+        let b = new_ipc_token();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
     }
 }

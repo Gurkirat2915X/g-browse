@@ -25,6 +25,7 @@ export interface TabsPayload {
 export interface TabRecord {
   id: number;
   title: Accessor<string>;
+  setTitle: (title: string) => void;
   url: Accessor<string>;
   favicon: Accessor<string | null | undefined>;
   is_loading: Accessor<boolean>;
@@ -231,11 +232,13 @@ declare global {
       postMessage: (msg: string) => void;
     };
     __gbrowseSetTabs?: (payload: TabsPayload) => void;
+    __gbrowseSetTabTitle?: (id: number, title: string) => void;
     __gbrowseSetUrl?: (url: string) => void;
     __gbrowseSetLoading?: (loading: boolean) => void;
     __gbrowseSetBookmarked?: (bookmarked: boolean) => void;
     __gbrowseSetNavState?: (canGoBack: boolean, canGoForward: boolean) => void;
     __gbrowseSetIncognito?: (incognito: boolean) => void;
+    __gbrowseInitialIncognito?: boolean;
     __gbrowseSetSettingsData?: (data: SettingsData) => void;
     __gbrowseSetGShieldState?: (state: GShieldState) => void;
     __gbrowseSetWhatsNew?: (state: WhatsNewState) => void;

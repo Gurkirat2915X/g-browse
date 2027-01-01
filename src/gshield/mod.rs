@@ -1110,10 +1110,16 @@ impl GShieldEngine {
         if !found {
             return Err("unknown filter list".to_string());
         }
-        let _ = fs::remove_file(lists::list_file(&self.inner.dir, id));
+        // In incognito the engine is read-only: never touch the persistent
+        // profile's list cache/meta from an incognito window.
+        if self.inner.persist {
+            let _ = fs::remove_file(lists::list_file(&self.inner.dir, id));
+        }
         if let Ok(mut meta) = self.inner.meta.lock() {
             meta.remove(id);
-            let _ = lists::save_meta(&self.inner.dir, &meta);
+            if self.inner.persist {
+                let _ = lists::save_meta(&self.inner.dir, &meta);
+            }
         }
         self.trigger_rebuild();
         Ok(())

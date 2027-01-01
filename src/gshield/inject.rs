@@ -9,6 +9,22 @@ pub const BOOTSTRAP_JS: &str = r##"
   if (window.__gshieldBootstrap) return;
   window.__gshieldBootstrap = true;
 
+  // Per-tab IPC token; captured before page scripts run so content cannot
+  // read the token or hijack IPC delivery.
+  const IPC_TOKEN = "__GBROWSE_IPC_TOKEN__";
+  const __ipcFn = (window.ipc && window.ipc.postMessage)
+    ? window.ipc.postMessage.bind(window.ipc)
+    : null;
+  const __ipcStringify = JSON.stringify;
+  const ipcSend = (msg) => {
+    try {
+      if (__ipcFn) {
+        msg.token = IPC_TOKEN;
+        __ipcFn(__ipcStringify(msg));
+      }
+    } catch (e) {}
+  };
+
   const legacySet = window.__gshieldSetEnabled;
   const DYN_ID = "__gshield-dynamic-style";
   const EXTRA_ID = "__gshield-extra-style";
@@ -83,9 +99,7 @@ pub const BOOTSTRAP_JS: &str = r##"
   }
 
   // Document-start ping: Rust replies with the precomputed page payload.
-  try {
-    if (window.ipc) window.ipc.postMessage(JSON.stringify({ type: "gshield_cosmetic_ready" }));
-  } catch (e) {}
+  ipcSend({ type: "gshield_cosmetic_ready" });
 
   // --- Generic cosmetic rules: collect classes/ids and batch-send to Rust ---
   const sent = new Set();
@@ -123,7 +137,7 @@ pub const BOOTSTRAP_JS: &str = r##"
     };
     pendingClasses.clear();
     pendingIds.clear();
-    try { if (window.ipc) window.ipc.postMessage(JSON.stringify(msg)); } catch (e) {}
+    ipcSend(msg);
   };
   const schedule = () => { if (flushTimer === null) flushTimer = setTimeout(flush, 250); };
   const startObserver = () => {

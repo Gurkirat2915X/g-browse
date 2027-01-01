@@ -22,6 +22,7 @@ function createTabRecord(tab: TabItem): TabRecord {
   return {
     id: tab.id,
     title,
+    setTitle,
     url,
     favicon,
     is_loading: isLoading,
@@ -174,6 +175,10 @@ window.__gbrowseSetTabs = (payload) => {
   }
   setTabs(ordered);
   setActiveId(payload.active_id);
+};
+
+window.__gbrowseSetTabTitle = (id, title) => {
+  tabRecords.get(id)?.setTitle(title);
 };
 
 window.__gbrowseSetUrl = (nextUrl) => {

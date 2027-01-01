@@ -71,15 +71,16 @@ pub fn resource_type_for_context(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'st
 /// Builds the per-tab document-start init script: baked feature/site flags,
 /// the built-in cosmetic/YouTube scriptlet shield, then the G-Shield
 /// bootstrap (per-page payload ping + generic selector scanner).
-pub fn tab_init_script(enabled: bool, cosmetic: bool, scriptlets: bool) -> String {
+pub fn tab_init_script(enabled: bool, cosmetic: bool, scriptlets: bool, ipc_token: &str) -> String {
     let b = |v: bool| if v { "true" } else { "false" };
+    let bootstrap = BOOTSTRAP_JS.replace("__GBROWSE_IPC_TOKEN__", ipc_token);
     format!(
         "window.__gshieldEnabled = {};\nwindow.__gshieldCosmetic = {};\nwindow.__gshieldScriptlets = {};\n{}\n{}",
         b(enabled),
         b(cosmetic),
         b(scriptlets),
         COSMETIC_AND_SCRIPTLET_JS,
-        BOOTSTRAP_JS
+        bootstrap
     )
 }
 
@@ -293,11 +294,13 @@ mod tests {
 
     #[test]
     fn init_script_bakes_flags() {
-        let js = tab_init_script(false, true, false);
+        let js = tab_init_script(false, true, false, "tok123");
         assert!(js.contains("window.__gshieldEnabled = false;"));
         assert!(js.contains("window.__gshieldCosmetic = true;"));
         assert!(js.contains("window.__gshieldScriptlets = false;"));
         assert!(js.contains("window.__gshieldInjected"));
         assert!(js.contains("__gshieldPayload"));
+        assert!(js.contains("const IPC_TOKEN = \"tok123\";"));
+        assert!(!js.contains("__GBROWSE_IPC_TOKEN__"));
     }
 }
