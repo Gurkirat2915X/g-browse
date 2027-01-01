@@ -4,7 +4,7 @@
   <p>A lightweight, fast desktop web browser built with Rust, SolidJS, TypeScript, and Tailwind CSS v4.</p>
   <p>
     <a href="https://github.com/Gurkirat2915X/g-browse/releases/latest">
-      <img src="https://img.shields.io/badge/release-v0.1.0-2563eb?style=flat-square" alt="Release v0.1.0" />
+      <img src="https://img.shields.io/badge/release-v0.1.1-2563eb?style=flat-square" alt="Release v0.1.1" />
     </a>
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0f172a?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/rust-2024-ea580c?style=flat-square" alt="Rust 2024" />
@@ -30,8 +30,8 @@
 
 Download the latest release from the [Releases page](https://github.com/Gurkirat2915X/g-browse/releases/latest):
 
-- **Installer (recommended):** `g-browse-0.1.0-setup-x64.exe` — installs per-user into `%LOCALAPPDATA%\Programs\G-browse` with no administrator prompt. Adds Start Menu shortcuts (including **Incognito**) and an optional Desktop shortcut.
-- **Portable:** `g-browse-v0.1.0-windows-x64.zip` — extract and run `g-browse.exe`.
+- **Installer (recommended):** `g-browse-0.1.1-setup-x64.exe` — installs per-user into `%LOCALAPPDATA%\Programs\G-browse` with no administrator prompt. Adds Start Menu shortcuts (including **Incognito**) and an optional Desktop shortcut.
+- **Portable:** `g-browse-v0.1.1-windows-x64.zip` — extract and run `g-browse.exe`.
 
 > **Note:** Binaries are currently unsigned, so Windows SmartScreen may show a warning on first launch. Choose **More info → Run anyway** if you trust the build.
 
@@ -49,6 +49,18 @@ Download the latest release from the [Releases page](https://github.com/Gurkirat
 - **Settings, History & Bookmarks** — built-in tab with live search, newest/oldest sorting, 20-per-page pagination, and individual entry removal.
 - **Built-in Updater** — checks GitHub Releases from Settings, verifies SHA-256 checksums, swaps the binary safely, and restarts automatically.
 - **SPA-aware address bar** — stays in sync across client-side `pushState`, `replaceState`, `popstate`, and `hashchange` navigations.
+
+---
+
+## Screenshots
+
+| Home | Dynamic Island |
+|:---:|:---:|
+| ![Home](assets/screenshots/01-home.png) | ![Dynamic Island media controls](assets/screenshots/02-dynamic-island.png) |
+
+| New Tab | Settings |
+|:---:|:---:|
+| ![New Tab page](assets/screenshots/03-new-tab.png) | ![Settings, History & Bookmarks](assets/screenshots/04-settings.png) |
 
 ---
 
